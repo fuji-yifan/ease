@@ -89,6 +89,7 @@ class EvalHarness:
             metrics["tool_call_count"] = 1
         elif "probe" in task:
             answer, tool_logs, metrics = self._run_probe(task)
+            trace_run_id = str(metrics.get("trace_run_id", ""))
         else:
             raw_turns = task.get("turns")
             turns: list[Any] = list(raw_turns) if isinstance(raw_turns, list) else [task["input"]]
@@ -170,6 +171,16 @@ class EvalHarness:
                 raise ValueError(f"eval setup path escapes root: {row['path']}")
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(str(row.get("content", "")), encoding="utf-8")
+        for row in task.get("setup_rag", []):
+            if not isinstance(row, dict) or not row.get("path"):
+                continue
+            self.agent.rag_index.ingest(
+                str(row["path"]),
+                namespace=str(row.get("namespace", self.config.rag_namespace)),
+                metadata=dict(row.get("metadata", {})) if isinstance(row.get("metadata"), dict) else {},
+                recursive=bool(row.get("recursive", True)),
+                prune=bool(row.get("prune", False)),
+            )
         for row in task.get("setup_memory", []):
             if isinstance(row, dict):
                 self.agent.memory.add(
@@ -189,6 +200,18 @@ class EvalHarness:
     def _cleanup_task(self, task: dict[str, Any]) -> None:
         if task.get("cleanup_setup", True) is False:
             return
+        for row in task.get("setup_rag", []):
+            if not isinstance(row, dict) or not row.get("path"):
+                continue
+            source_path = str(row["path"])
+            namespace = str(row.get("namespace", self.config.rag_namespace))
+            target = (self.config.root / source_path).resolve()
+            if target.is_dir():
+                prefix = target.relative_to(self.config.root.resolve()).as_posix().rstrip("/")
+                for source in self.agent.rag_index.list_sources(namespace=namespace, prefix=prefix):
+                    self.agent.rag_index.delete(str(source.get("path", "")), namespace=namespace)
+            else:
+                self.agent.rag_index.delete(source_path, namespace=namespace)
         root = self.config.root.resolve()
         for row in task.get("setup_files", []):
             if not isinstance(row, dict) or not row.get("path"):
@@ -224,6 +247,45 @@ class EvalHarness:
             answer = str(messages[0]["content"])
             metrics.update({"selected_tools": list(self.agent.last_selected_tools), "prompt_chars": len(answer)})
             return answer, [f"PROMPT chars={len(answer)} tools={len(self.agent.last_selected_tools)}"], metrics
+        if probe == "rag_intent":
+            intent = self.agent.rag.intent_router.route(query)
+            metrics["rag_intent"] = intent.label
+            return json.dumps(intent.to_dict(), ensure_ascii=False), [], metrics
+        if probe == "rag_retrieval":
+            namespace = str(task.get("namespace", self.config.rag_namespace))
+            run_id = self.agent.tracer.start(query, meta={"runtime": "eval", "probe": "rag_retrieval"})
+            bundle = self.agent._prepare_rag_context(query, namespace=namespace)
+            self.agent.tracer.end(bundle.context or "No RAG matches", status="completed")
+            metrics.update(
+                {
+                    "rag_intent": bundle.intent.label,
+                    "rag_sources": [hit.chunk.source_path for hit in bundle.hits],
+                    "rag_chunks": [hit.chunk.id for hit in bundle.hits],
+                    "rag_hit_count": len(bundle.hits),
+                    "rag_memory_count": len(bundle.memories),
+                    "trace_run_id": run_id,
+                }
+            )
+            return bundle.context or "No RAG matches", [], metrics
+        if probe == "rag_grounding":
+            namespace = str(task.get("namespace", self.config.rag_namespace))
+            run_id = self.agent.tracer.start(query, meta={"runtime": "eval", "probe": "rag_grounding"})
+            bundle = self.agent._prepare_rag_context(query, namespace=namespace)
+            report = self.agent.rag.evaluate_answer(str(task.get("answer", "")), bundle)
+            self.agent.tracer.event("rag_generation_eval", report.to_dict())
+            self.agent.tracer.end(str(task.get("answer", "")), status="completed" if report.passed else "ungrounded")
+            metrics.update(
+                {
+                    "rag_intent": bundle.intent.label,
+                    "rag_sources": [hit.chunk.source_path for hit in bundle.hits],
+                    "rag_chunks": [hit.chunk.id for hit in bundle.hits],
+                    "rag_hit_count": len(bundle.hits),
+                    "rag_grounded": report.passed,
+                    "rag_citation_coverage": report.citation_coverage,
+                    "trace_run_id": run_id,
+                }
+            )
+            return json.dumps(report.to_dict(), ensure_ascii=False), [], metrics
         if probe == "task_route":
             task_route = self.agent.coordinator.route_task(query)
             return json.dumps(task_route.to_dict(), ensure_ascii=False), [], metrics

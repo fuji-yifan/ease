@@ -72,6 +72,8 @@ DEFAULT_ALERT_RULES = [
     AlertRule("sandbox-rollback-any", "sandbox.rollback", severity="warning", description="A failed shell/Python execution rolled back file changes."),
     AlertRule("llm-retry-any", "llm.retry", severity="warning", description="An LLM request required a retry."),
     AlertRule("multi-agent-fallback-any", "multi_agent.fallback", severity="warning", description="A role agent used fallback output."),
+    AlertRule("rag-retrieval-error-any", "rag.retrieval.error", severity="warning", description="A RAG retrieval failed and degraded to the remaining context sources."),
+    AlertRule("rag-ungrounded-answer-any", "rag.generation.ungrounded", severity="warning", description="A generated RAG answer omitted available citations or referenced unknown evidence."),
 ]
 
 

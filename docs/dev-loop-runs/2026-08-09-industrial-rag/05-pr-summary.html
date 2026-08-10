@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Evolva Industrial RAG Summary</title>
+  <style>
+    body { margin: 0; font: 16px/1.6 system-ui, sans-serif; color: #171717; background: #f5f6f8; }
+    main { max-width: 920px; margin: 40px auto; padding: 32px; background: white; border: 1px solid #d8dce3; }
+    h1, h2 { margin: 0 0 12px; }
+    h2 { margin-top: 28px; font-size: 20px; }
+    code { background: #eef0f3; padding: 2px 5px; }
+    .result { border-left: 4px solid #16803c; padding: 10px 14px; background: #edf8f0; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; }
+    .item { padding: 14px; border: 1px solid #d8dce3; }
+    ul { padding-left: 22px; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Evolva Industrial RAG</h1>
+    <p class="result"><strong>验收通过：</strong>完成意图识别、多 Agent 共享路由、知识与记忆召回、LLM 上下文组装、Trace/指标及 Eval 闭环。</p>
+    <h2>能力</h2>
+    <div class="grid">
+      <div class="item"><strong>知识生命周期</strong><br>增量导入、显式 prune、删除、状态与新鲜度。</div>
+      <div class="item"><strong>混合检索</strong><br>BM25、可插拔 embedding、RRF、过滤与稳定引用。</div>
+      <div class="item"><strong>安全边界</strong><br>路径限制、脱敏、namespace ACL、不可信证据标记。</div>
+      <div class="item"><strong>质量闭环</strong><br>Trace、指标、告警、RAG probes/scorers 和 CI baseline。</div>
+    </div>
+    <h2>质量门</h2>
+    <ul>
+      <li><code>271 passed, 1 skipped</code>，RAG 专项 38 条。</li>
+      <li>Ruff、Mypy、包构建通过。</li>
+      <li>7 组 Eval 全部 1.000，无回归。</li>
+    </ul>
+    <h2>边界</h2>
+    <p>本次交付是单机、受容量约束的本地生产基线。远程向量库、企业 IAM、OCR/PDF 和语义事实一致性评审保留为后续适配层。</p>
+  </main>
+</body>
+</html>

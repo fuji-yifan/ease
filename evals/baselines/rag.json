@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "name": "rag",
+  "summary": {
+    "total": 4,
+    "passed": 4,
+    "failed": 0,
+    "avg_score": 1.0
+  },
+  "tasks": {
+    "rag_intent_knowledge_001": {
+      "passed": true,
+      "min_score": 1.0
+    },
+    "rag_retrieval_provenance_001": {
+      "passed": true,
+      "min_score": 1.0
+    },
+    "rag_namespace_isolation_001": {
+      "passed": true,
+      "min_score": 1.0
+    },
+    "rag_generation_grounding_001": {
+      "passed": true,
+      "min_score": 1.0
+    }
+  }
+}

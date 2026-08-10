@@ -19,6 +19,7 @@ class Capability(str, Enum):
     POLICY = "policy"
     SANDBOX_INFO = "sandbox_info"
     REPO_INDEX = "repo_index"
+    RAG = "rag"
     MCP_CONFIG = "mcp_config"
     MCP_CALL = "mcp_call"
     DELEGATE = "delegate"
@@ -73,6 +74,10 @@ DEFAULT_TOOL_CAPABILITIES: dict[str, list[Capability]] = {
     "repo_index_build": [Capability.REPO_INDEX, Capability.READ_FILE, Capability.WRITE_FILE],
     "repo_index_search": [Capability.REPO_INDEX, Capability.READ_FILE],
     "repo_index_status": [Capability.REPO_INDEX, Capability.READ_FILE],
+    "rag_ingest": [Capability.RAG, Capability.READ_FILE, Capability.WRITE_FILE],
+    "rag_search": [Capability.RAG, Capability.READ_FILE],
+    "rag_status": [Capability.RAG, Capability.READ_FILE],
+    "rag_delete": [Capability.RAG, Capability.WRITE_FILE],
     "mcp_servers": [Capability.MCP_CONFIG],
     "mcp_presets": [Capability.MCP_CONFIG],
     "mcp_add_preset": [Capability.MCP_CONFIG, Capability.WRITE_FILE],

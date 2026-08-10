@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Evolva TUI Production UX</title>
+  <style>
+    body { margin: 0; background: #0b0b0a; color: #eee9dc; font: 16px/1.55 ui-sans-serif, system-ui, sans-serif; }
+    main { max-width: 980px; margin: 0 auto; padding: 48px 28px 72px; }
+    h1 { margin: 0 0 8px; font-size: 38px; letter-spacing: 0; }
+    h2 { margin: 36px 0 12px; font-size: 20px; color: #efb84b; }
+    p { max-width: 760px; color: #c9c3b5; }
+    .meta { color: #8f8a7e; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
+    .card { border: 1px solid #3d382e; border-radius: 6px; padding: 18px; background: #11110f; }
+    .card strong { display: block; margin-bottom: 6px; color: #f5ead1; }
+    .result { display: flex; flex-wrap: wrap; gap: 10px; }
+    .result span { border: 1px solid #4a4437; border-radius: 4px; padding: 8px 11px; color: #d9cfba; }
+    .warning { border-left: 3px solid #efb84b; padding: 10px 14px; background: #16130d; }
+    code { color: #f1c86f; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>TUI Production UX</h1>
+    <div class="meta">Evolva · 2026-07-15 · base 1f7673b</div>
+    <p>The workbench now keeps permission state explicit, preserves input during long runs, streams useful progress, diagnoses Provider failures, and can restore files changed by an Agent turn.</p>
+
+    <h2>Delivered</h2>
+    <section class="grid">
+      <div class="card"><strong>Permission runtime</strong>Four visible modes, working Textual approval keys, no implicit local bypass.</div>
+      <div class="card"><strong>Provider reliability</strong>Chat and Responses protocols, SSE, typed failures, retry, and active preflight.</div>
+      <div class="card"><strong>Terminal ergonomics</strong>Compact responsive layout, full editor state, history, multiline input, and Slash menu.</div>
+      <div class="card"><strong>Long-running work</strong>Streaming progress, queued prompts, familiar cancellation, and guarded exit.</div>
+      <div class="card"><strong>Recovery</strong>Conflict-aware file checkpoints with preview, approval, restore, and force controls.</div>
+      <div class="card"><strong>Engineering context</strong>Git, session, permission, context, elapsed time, queue, token, tool, and cost status.</div>
+    </section>
+
+    <h2>Evidence</h2>
+    <div class="result">
+      <span>233 passed</span><span>1 skipped</span><span>77% coverage</span><span>Ruff pass</span><span>Mypy pass</span><span>58/58 Eval tasks</span><span>Build pass</span>
+    </div>
+
+    <h2>Provider Note</h2>
+    <p class="warning">The local script's configured Responses endpoint returns HTTP 404. Evolva now reports this clearly through <code>/doctor</code>; the authoritative Provider URL still needs to be supplied.</p>
+  </main>
+</body>
+</html>

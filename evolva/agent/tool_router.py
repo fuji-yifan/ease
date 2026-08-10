@@ -29,6 +29,10 @@ class ToolRouter:
             "记住 偏好 回忆 经验 技能 上下文 memory remember recall preference skill context",
             ("remember", "recall", "context_view", "context_add", "list_skills", "save_skill"),
         ),
+        "knowledge": (
+            "知识库 文档 资料 规范 手册 指南 引用 knowledge documentation handbook runbook policy guide",
+            ("rag_search", "rag_status", "rag_ingest"),
+        ),
         "planning": (
             "计划 任务 步骤 工作流 多代理 plan todo workflow agent delegate collaborate",
             ("todo_add", "todo_list", "todo_update", "delegate_agent", "collaborate"),
@@ -39,7 +43,7 @@ class ToolRouter:
             ("file_to_text", "ocr_image", "video_probe", "audio_transcribe", "pdf_extract", "spreadsheet_describe"),
         ),
     }
-    DEFAULTS = ("list_files", "read_file", "repo_index_search", "recall", "context_view", "sandbox_info")
+    DEFAULTS = ("list_files", "read_file", "repo_index_search", "rag_search", "recall", "context_view", "sandbox_info")
 
     def __init__(self, registry: ToolRegistry, *, limit: int = 8):
         self.registry = registry

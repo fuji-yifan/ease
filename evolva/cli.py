@@ -4,6 +4,7 @@ import argparse
 import json
 import shlex
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -54,6 +55,11 @@ Commands:
   /repo build          Build local repository index
   /repo status         Show repository index freshness and skipped files
   /repo search <query> Search symbols, references, and code chunks
+  /rag ingest <path>  Incrementally ingest a local knowledge source
+  /rag search <query> Search local knowledge with citations
+  /rag status         Show RAG sources, chunks, namespaces, and backend
+  /rag delete <source>
+                       Remove one source from the active RAG namespace
   /mcp                 List MCP servers
   /mcp add <name> <cmd...>
                        Add a stdio MCP server to the local workspace
@@ -132,6 +138,30 @@ def handle_command(agent: EvolvaAgent, line: str) -> bool:
     if line.startswith("/context"):
         query = line.removeprefix("/context").strip()
         print(agent.context.render(query=query))
+        return True
+    if line.startswith("/rag"):
+        rest = line.removeprefix("/rag").strip()
+        if rest in {"", "status"}:
+            result = agent._call_tool("rag_status", {"namespace": agent.config.rag_namespace})
+        elif rest.startswith("search "):
+            result = agent._call_tool(
+                "rag_search",
+                {"query": rest.removeprefix("search ").strip(), "namespace": agent.config.rag_namespace, "limit": agent.config.rag_top_k},
+            )
+        elif rest.startswith("ingest "):
+            result = agent._call_tool(
+                "rag_ingest",
+                {"path": rest.removeprefix("ingest ").strip(), "namespace": agent.config.rag_namespace, "recursive": True, "prune": False},
+            )
+        elif rest.startswith("delete "):
+            result = agent._call_tool(
+                "rag_delete",
+                {"source": rest.removeprefix("delete ").strip(), "namespace": agent.config.rag_namespace},
+            )
+        else:
+            print("Usage: /rag status | /rag ingest <path> | /rag search <query> | /rag delete <source>")
+            return True
+        print(result.output)
         return True
     if line.startswith("/todo"):
         rest = line.removeprefix("/todo").strip()
@@ -850,6 +880,58 @@ def _loop_text(args: argparse.Namespace, field: str) -> str:
     return str(value or "").strip()
 
 
+def rag_cmd(args: argparse.Namespace) -> int:
+    config = config_from_args(args)
+    namespace = str(getattr(args, "namespace", "") or config.rag_namespace)
+    if namespace != config.rag_namespace:
+        config = replace(config, rag_namespace=namespace, rag_allowed_namespaces=(namespace,))
+    agent = EvolvaAgent(config, assume_yes=bool(getattr(args, "yes", False)))
+    try:
+        if args.rag_cmd == "ingest":
+            result = agent._call_tool(
+                "rag_ingest",
+                {
+                    "path": str(args.path),
+                    "namespace": namespace,
+                    "metadata": _parse_key_values(args.metadata),
+                    "recursive": not args.no_recursive,
+                    "prune": bool(args.prune),
+                },
+            )
+        elif args.rag_cmd == "search":
+            result = agent._call_tool(
+                "rag_search",
+                {"query": args.query, "namespace": namespace, "limit": args.limit, "filters": _parse_key_values(args.filter)},
+            )
+        elif args.rag_cmd == "status":
+            result = agent._call_tool("rag_status", {"namespace": namespace if args.namespace else ""})
+        elif args.rag_cmd == "delete":
+            result = agent._call_tool("rag_delete", {"source": args.source, "namespace": namespace})
+        else:
+            raise SystemExit("unknown RAG command")
+    except ValueError as exc:
+        print(f"RAG argument error: {exc}")
+        return 2
+    if getattr(args, "json", False) and isinstance(result.data, dict):
+        print(json.dumps(result.data, ensure_ascii=False, indent=2))
+    else:
+        print(result.output)
+    return 0 if result.ok else 1
+
+
+def _parse_key_values(values: list[str] | None) -> dict[str, str]:
+    parsed: dict[str, str] = {}
+    for item in values or []:
+        if "=" not in item:
+            raise ValueError(f"expected KEY=VALUE, got: {item}")
+        key, value = item.split("=", 1)
+        key = key.strip()
+        if not key:
+            raise ValueError(f"metadata key cannot be empty: {item}")
+        parsed[key] = value.strip()
+    return parsed
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="evolva",
@@ -860,7 +942,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-tools", action="store_true", help="Hide the TUI tool log panel at startup")
     parser.add_argument("--fullscreen", action="store_true", help="Use the legacy full-screen curses TUI")
     parser.add_argument("--root", type=Path, help="Project root for sandbox, runtime state, traces, memory, and repo index; defaults to the current directory or EVOLVA_ROOT")
-    sub = parser.add_subparsers(dest="cmd", required=False, metavar="{tui,ask,trace,metrics,migrate,sandbox,eval,taskset,evolve,optimize,dream,loop,workflow,mcp}")
+    sub = parser.add_subparsers(dest="cmd", required=False, metavar="{tui,ask,trace,metrics,migrate,sandbox,eval,taskset,evolve,optimize,dream,loop,workflow,mcp,rag}")
     tui_p = sub.add_parser("tui", help="Open the Evolva TUI workbench explicitly")
     tui_p.add_argument("--yes", action="store_true", help="Approve shell/python tools without prompting")
     tui_p.add_argument("--no-tools", action="store_true", help="Hide the tool log panel at startup")
@@ -873,6 +955,35 @@ def build_parser() -> argparse.ArgumentParser:
     once_p.add_argument("--yes", action="store_true")
     once_p.add_argument("--show-tools", action="store_true")
     once_p.set_defaults(func=once)
+
+    rag_p = sub.add_parser("rag", help="Ingest, search, inspect, and remove governed local knowledge")
+    rag_sub = rag_p.add_subparsers(dest="rag_cmd", required=True)
+    rag_ingest_p = rag_sub.add_parser("ingest", help="Incrementally ingest or synchronize a file/directory")
+    rag_ingest_p.add_argument("path", type=Path)
+    rag_ingest_p.add_argument("--namespace", default="")
+    rag_ingest_p.add_argument("--metadata", action="append", default=[], metavar="KEY=VALUE")
+    rag_ingest_p.add_argument("--no-recursive", action="store_true")
+    rag_ingest_p.add_argument("--prune", action="store_true", help="Remove indexed sources missing from this directory scope")
+    rag_ingest_p.add_argument("--yes", action="store_true", help="Approve the governed index mutation")
+    rag_ingest_p.add_argument("--json", action="store_true")
+    rag_ingest_p.set_defaults(func=rag_cmd)
+    rag_search_p = rag_sub.add_parser("search", help="Search indexed knowledge with citations")
+    rag_search_p.add_argument("query")
+    rag_search_p.add_argument("--namespace", default="")
+    rag_search_p.add_argument("--limit", type=int, default=6)
+    rag_search_p.add_argument("--filter", action="append", default=[], metavar="KEY=VALUE")
+    rag_search_p.add_argument("--json", action="store_true")
+    rag_search_p.set_defaults(func=rag_cmd)
+    rag_status_p = rag_sub.add_parser("status", help="Show source, chunk, namespace, and embedding status")
+    rag_status_p.add_argument("--namespace", default="")
+    rag_status_p.add_argument("--json", action="store_true")
+    rag_status_p.set_defaults(func=rag_cmd)
+    rag_delete_p = rag_sub.add_parser("delete", help="Remove one source from a namespace")
+    rag_delete_p.add_argument("source")
+    rag_delete_p.add_argument("--namespace", default="")
+    rag_delete_p.add_argument("--yes", action="store_true", help="Approve the governed index mutation")
+    rag_delete_p.add_argument("--json", action="store_true")
+    rag_delete_p.set_defaults(func=rag_cmd)
 
     trace_p = sub.add_parser("trace", help="Automation: inspect or replay execution traces")
     trace_sub = trace_p.add_subparsers(dest="trace_cmd", required=True)

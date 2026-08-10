@@ -6,18 +6,21 @@ import json
 import locale
 import os
 import shlex
+import subprocess
 import sys
 import textwrap
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
+from enum import Enum
 from queue import Empty, Queue
 from typing import Any
 
 from evolva.agent.dream import DreamEngine
 from evolva.agent.evolution_analyzer import EvalEvolutionAnalyzer, TraceEvolutionAnalyzer, apply_proposals, render_analysis, render_reports
 from evolva.agent.core import EvolvaAgent, TurnResult
-from evolva.agent.llm import CancellationToken
+from evolva.agent.llm import CancellationToken, LLMError
 from evolva.agent.redaction import redacted_json_dumps
 from evolva.config import AgentConfig, mask_secret, remove_runtime_config_keys, save_runtime_config
 from evolva.loops import LoopDraftSession, LoopRunner, render_confirmed_draft, render_loop_draft, render_loop_result, render_loop_specs, render_loop_validation, validate_loop_spec
@@ -42,23 +45,81 @@ except Exception:  # pragma: no cover - exercised through fallback tests.
     TEXTUAL_AVAILABLE = False
 
 
-TUI_HELP = """
-TUI keys:
-  Enter          Send message or command
-  Ctrl+L         Clear screen messages
-  Ctrl+T         Toggle tool log panel
-  Ctrl+R         Show recent traces
-  Ctrl+X         Show latest trace context events
-  F2             Prepare /model command
-  F4             Open provider setup command
-  PgUp/PgDn      Scroll chat
-  Up/Down        Navigate input history
-  Esc            Cancel current input line
-  /exit          Quit
+@dataclass(frozen=True)
+class SlashCommand:
+    name: str
+    description: str
+    takes_argument: bool = True
 
-Commands:
-  /help, /config [set|wizard|clear], /session [list|new|use|rename|fork|retry], /resume [run_id|latest], /tools, /skills, /memory [query|stats|recent n], /context [query], /todo, /agents, /trace [list|show|context], /model [name], /policy, /mcp [add|remove|tools|health], /image <path|url> [text], /evolve [feedback|status|audit|trace|apply-trace|eval|apply-eval], /dream [status|backlog|verify|verify --promote|apply|--min-confidence n], /loop [list|show|run], /run <tool> <json>
-""".strip()
+
+SLASH_COMMANDS = (
+    SlashCommand("/help", "Show keys and command index", False),
+    SlashCommand("/config", "Inspect or change provider settings"),
+    SlashCommand("/doctor", "Validate provider endpoint and protocol", False),
+    SlashCommand("/permissions", "Inspect or change the execution mode"),
+    SlashCommand("/session", "List, create, switch, rename, fork, or retry sessions"),
+    SlashCommand("/resume", "Resume an interrupted agent checkpoint"),
+    SlashCommand("/retry", "Retry the last failed prompt", False),
+    SlashCommand("/rewind", "Preview or restore files changed by a run"),
+    SlashCommand("/queue", "Inspect or clear queued prompts"),
+    SlashCommand("/cancel", "Cancel the active run", False),
+    SlashCommand("/tools", "List governed tools", False),
+    SlashCommand("/skills", "List reusable skills", False),
+    SlashCommand("/memory", "Search or inspect memory"),
+    SlashCommand("/context", "Search active context"),
+    SlashCommand("/todo", "Inspect or edit the task list"),
+    SlashCommand("/agents", "Inspect or run role agents"),
+    SlashCommand("/trace", "List traces or inspect trace context"),
+    SlashCommand("/model", "Inspect or switch model"),
+    SlashCommand("/policy", "Inspect execution policy", False),
+    SlashCommand("/repo", "Build or search the repository index"),
+    SlashCommand("/rag", "Ingest, search, inspect, or remove local knowledge"),
+    SlashCommand("/mcp", "Manage MCP servers and tools"),
+    SlashCommand("/image", "Ask about a local image or URL"),
+    SlashCommand("/evolve", "Inspect evidence-based evolution"),
+    SlashCommand("/dream", "Inspect or apply verified improvements"),
+    SlashCommand("/loop", "Plan, validate, or run a loop"),
+    SlashCommand("/workflow", "Run a workflow specification"),
+    SlashCommand("/run", "Run one governed tool"),
+    SlashCommand("/exit", "Exit Evolva", False),
+)
+COMMAND_NAMES = tuple(command.name for command in SLASH_COMMANDS)
+
+
+def _tui_help() -> str:
+    commands = "\n".join(f"  {item.name:<14} {item.description}" for item in SLASH_COMMANDS)
+    return (
+        "TUI keys:\n"
+        "  Enter          Send message or command\n"
+        "  Ctrl+J         Insert a new line\n"
+        "  Left/Right     Move the cursor; Ctrl+Left/Right moves by word\n"
+        "  Up/Down        Navigate input history\n"
+        "  Tab            Complete slash commands\n"
+        "  Shift+Tab      Cycle permission mode\n"
+        "  PgUp/PgDn      Scroll conversation\n"
+        "  Ctrl+C         Cancel run, or clear the current draft\n"
+        "  Ctrl+D         Exit when idle\n"
+        "  Ctrl+T         Toggle trace/tool panel\n"
+        "  Ctrl+R         Show recent traces\n"
+        "  Ctrl+X         Show latest trace context\n\n"
+        "Commands:\n" + commands
+    )
+
+
+TUI_HELP = _tui_help()
+
+
+class PermissionMode(str, Enum):
+    """User-visible execution posture for policy-approved tool requests."""
+
+    ASK = "ask"
+    ACCEPT_EDITS = "accept-edits"
+    PLAN = "plan"
+    BYPASS = "bypass"
+
+    def next(self) -> "PermissionMode":
+        order = (self.ASK, self.ACCEPT_EDITS, self.PLAN, self.BYPASS)
+        return order[(order.index(self) + 1) % len(order)]
 
 
 @dataclass
@@ -68,6 +129,59 @@ class ChatLine:
     ts: str
 
 
+@dataclass(frozen=True)
+class TUIFailure:
+    kind: str
+    message: str
+    action: str
+    prompt: str = ""
+    retryable: bool = False
+    request_id: str = ""
+    attempts: int = 1
+    status_code: int | None = None
+
+    @classmethod
+    def from_exception(cls, exc: BaseException, *, prompt: str = "", context: str = "Agent") -> "TUIFailure":
+        if isinstance(exc, LLMError):
+            return cls(
+                kind=exc.kind,
+                message=str(exc),
+                action=exc.action,
+                prompt=prompt,
+                retryable=exc.retryable,
+                request_id=exc.request_id,
+                attempts=exc.attempts,
+                status_code=exc.status_code,
+            )
+        text = str(exc)
+        lowered = text.lower()
+        if "cancel" in lowered:
+            kind, retryable, action = "cancelled", True, "Retry with /retry or resume the latest checkpoint."
+        elif "timed out" in lowered or "timeout" in lowered:
+            kind, retryable, action = "timeout", True, "Retry with /retry or increase the configured timeout."
+        elif "network" in lowered or "urlopen" in lowered or "name or service" in lowered:
+            kind, retryable, action = "network", True, "Check network access and the provider URL, then use /retry."
+        else:
+            kind, retryable, action = "runtime", False, "Inspect /trace context latest, then use /resume latest when available."
+        return cls(kind, f"{context} error: {text}", action, prompt=prompt, retryable=retryable)
+
+    def render(self) -> str:
+        details = [f"[{self.kind.upper()}] {self.message}"]
+        metadata: list[str] = []
+        if self.status_code is not None:
+            metadata.append(f"HTTP {self.status_code}")
+        if self.request_id:
+            metadata.append(f"request_id={self.request_id}")
+        if self.attempts > 1:
+            metadata.append(f"attempts={self.attempts}")
+        if metadata:
+            details.append(" · ".join(metadata))
+        details.append("Next: " + self.action)
+        if self.prompt:
+            details.append("Actions: /retry · /resume latest · /config wizard")
+        return "\n".join(details)
+
+
 class TUIConfirmation:
     """Confirmation adapter used by EvolvaAgent in TUI mode."""
 
@@ -75,13 +189,21 @@ class TUIConfirmation:
         self.app = app
 
     def ask(self, tool_name: str, args: dict[str, Any]) -> bool:
-        if self.app.assume_yes:
+        if self.app.permission_mode is PermissionMode.BYPASS:
             return True
+        if self.app.permission_mode is PermissionMode.PLAN:
+            return False
         prompt = f"Allow tool `{tool_name}` with args {redacted_json_dumps(args, ensure_ascii=False)}? y/N"
         return self.app.request_confirmation(prompt)
 
     def ask_request(self, request: dict[str, Any]) -> str:
-        if self.app.assume_yes:
+        mode = self.app.permission_mode
+        if mode is PermissionMode.BYPASS:
+            return "automatic"
+        if mode is PermissionMode.PLAN:
+            return "deny"
+        capabilities = {str(item) for item in request.get("capabilities", [])}
+        if mode is PermissionMode.ACCEPT_EDITS and "write_file" in capabilities and capabilities <= {"read_file", "write_file"}:
             return "automatic"
         prompt = str(request.get("summary") or f"Allow tool `{request.get('tool', '')}`?")
         return self.app.request_approval(prompt + "  [y] once / [a] session / [N] deny")
@@ -89,8 +211,9 @@ class TUIConfirmation:
 
 class EvolvaTUI:
     def __init__(self, assume_yes: bool = False, show_tools: bool = True, config: AgentConfig | None = None):
-        self.agent = EvolvaAgent(config or AgentConfig(), assume_yes=assume_yes, confirmer=TUIConfirmation(self))
         self.assume_yes = assume_yes
+        self.permission_mode = PermissionMode.BYPASS if assume_yes else PermissionMode.ASK
+        self.agent = EvolvaAgent(config or AgentConfig(), assume_yes=assume_yes, confirmer=TUIConfirmation(self))
         self.show_tools = show_tools
         self.messages: list[ChatLine] = []
         self.tool_logs: list[str] = []
@@ -108,6 +231,15 @@ class EvolvaTUI:
         self.stdscr: Any = None
         self._cached_version: str | None = None
         self.current_cancellation: CancellationToken | None = None
+        self.last_failed_input = ""
+        self.pending_inputs: deque[str] = deque()
+        self.active_input = ""
+        self.run_started_at: float | None = None
+        self.current_stream_text = ""
+        self.doctor_running = False
+        self._git_cache: tuple[str, bool] = ("no-git", False)
+        self._git_cache_at = 0.0
+        self._git_refreshing = False
 
     def run(self) -> int:
         try:
@@ -195,21 +327,40 @@ class EvolvaTUI:
         self.confirmation_answer = None
         return answer
 
+    def resolve_approval(self, scope: str) -> bool:
+        """Resolve the currently visible approval from either TUI renderer."""
+
+        if self.confirmation_event is None:
+            return False
+        normalized = scope if scope in {"once", "session"} else "deny"
+        self.confirmation_answer = normalized
+        if normalized == "once":
+            self.status = "Tool approved once."
+        elif normalized == "session":
+            self.status = "Tool approved for this session."
+        else:
+            self.status = "Tool denied."
+        self.confirmation_event.set()
+        return True
+
+    def set_permission_mode(self, mode: PermissionMode | str) -> PermissionMode:
+        resolved = mode if isinstance(mode, PermissionMode) else PermissionMode(str(mode))
+        if resolved is not self.permission_mode:
+            self.agent.session_approvals.clear()
+        self.permission_mode = resolved
+        self.agent.assume_yes = resolved is PermissionMode.BYPASS
+        self.status = f"Permission mode: {resolved.value}"
+        return resolved
+
     def _handle_key(self, ch: int | str) -> bool | None:
         text = self._key_text(ch)
         if self.confirmation_event is not None:
             if text in ("y", "Y"):
-                self.confirmation_answer = "once"
-                self.status = "Tool approved."
-                self.confirmation_event.set()
+                self.resolve_approval("once")
             elif text in ("a", "A"):
-                self.confirmation_answer = "session"
-                self.status = "Tool approved for this session."
-                self.confirmation_event.set()
+                self.resolve_approval("session")
             elif text in ("n", "N", "\x1b", "\n", "\r") or self._is_key(ch, curses.KEY_ENTER):
-                self.confirmation_answer = "deny"
-                self.status = "Tool denied."
-                self.confirmation_event.set()
+                self.resolve_approval("deny")
             return None
         if self.busy:
             if text == "\x0b":  # Ctrl+K
@@ -311,10 +462,10 @@ class EvolvaTUI:
         return isinstance(ch, int) and ch in keys
 
     def _complete_command(self) -> None:
-        commands = ["/help", "/config", "/session", "/resume", "/cancel", "/tools", "/skills", "/memory", "/context", "/todo", "/agents", "/trace", "/model", "/policy", "/repo", "/mcp", "/image", "/evolve", "/dream", "/loop", "/run", "/exit"]
-        matches = [c for c in commands if c.startswith(self.input_text)]
+        matches = [name for name in COMMAND_NAMES if name.startswith(self.input_text)]
         if len(matches) == 1:
-            self.input_text = matches[0] + (" " if matches[0] not in {"/help", "/tools", "/skills", "/exit"} else "")
+            item = next(command for command in SLASH_COMMANDS if command.name == matches[0])
+            self.input_text = matches[0] + (" " if item.takes_argument else "")
             self.status = f"Completed {matches[0]}"
         elif matches:
             self.status = "Matches: " + ", ".join(matches)
@@ -332,7 +483,41 @@ class EvolvaTUI:
     def _launch_chat(self, line: str) -> None:
         token = CancellationToken()
         self.current_cancellation = token
+        self.active_input = line
+        self.run_started_at = time.monotonic()
         threading.Thread(target=self._worker_chat, args=(line, token), daemon=True).start()
+
+    def enqueue_input(self, line: str) -> int:
+        line = line.strip()
+        if not line:
+            return len(self.pending_inputs)
+        self.pending_inputs.append(line)
+        self.status = f"Queued {len(self.pending_inputs)} prompt(s)"
+        self.agent.tracer.event("prompt_queued", {"queue_depth": len(self.pending_inputs), "chars": len(line)})
+        return len(self.pending_inputs)
+
+    def _start_next_queued(self) -> bool:
+        if self.busy or not self.pending_inputs:
+            return False
+        line = self.pending_inputs.popleft()
+        self._add_system(f"Starting queued input ({len(self.pending_inputs)} remaining).")
+        if line.startswith("/"):
+            self._handle_command(line)
+            if not self.busy:
+                self._start_next_queued()
+            return True
+        self.busy = True
+        self.status = "thinking"
+        self._launch_chat(line)
+        return True
+
+    def _finish_active(self) -> None:
+        self.busy = False
+        self.current_cancellation = None
+        self.active_input = ""
+        self.run_started_at = None
+        self.status = "Ready"
+        self._start_next_queued()
 
     def cancel_active(self) -> bool:
         if not self.busy or self.current_cancellation is None:
@@ -344,10 +529,15 @@ class EvolvaTUI:
 
     def _worker_chat(self, line: str, cancellation_token: CancellationToken | None = None) -> None:
         try:
-            result = self.agent.chat(line, cancellation_token=cancellation_token, event_callback=self._queue_agent_event)
+            result = self.agent.chat(
+                line,
+                cancellation_token=cancellation_token,
+                event_callback=self._queue_agent_event,
+                stream_response=True,
+            )
             self.queue.put(("agent_result", result))
         except Exception as exc:
-            self.queue.put(("error", f"Agent error: {exc}"))
+            self.queue.put(("error", TUIFailure.from_exception(exc, prompt=line)))
 
     def _worker_chat_image(self, question: str, image: str) -> None:
         try:
@@ -355,6 +545,13 @@ class EvolvaTUI:
             self.queue.put(("agent_result", result))
         except Exception as exc:
             self.queue.put(("error", f"Image chat error: {exc}"))
+
+    def _worker_provider_doctor(self) -> None:
+        try:
+            timeout = min(15, max(1, int(self.agent.config.request_timeout)))
+            self.queue.put(("doctor_result", self.agent.llm.probe(timeout=timeout)))
+        except Exception as exc:
+            self.queue.put(("doctor_error", TUIFailure.from_exception(exc, context="Provider doctor")))
 
     def _worker_resume(self, run_id: str) -> None:
         try:
@@ -364,6 +561,15 @@ class EvolvaTUI:
             self.queue.put(("error", f"Resume error: {exc}"))
 
     def _queue_agent_event(self, event: dict[str, Any]) -> None:
+        kind = str(event.get("kind", ""))
+        raw_data = event.get("data")
+        data: dict[str, Any] = raw_data if isinstance(raw_data, dict) else {}
+        if kind == "llm_stream_start":
+            self.queue.put(("agent_stream_reset", data))
+            return
+        if kind == "llm_delta":
+            self.queue.put(("agent_delta", str(data.get("delta") or "")))
+            return
         rendered = self._format_agent_event(event)
         if rendered:
             self.queue.put(("agent_event", rendered))
@@ -377,6 +583,8 @@ class EvolvaTUI:
             return "PLAN  " + " -> ".join(str(item) for item in data.get("plan", []))
         if kind == "langgraph_node" and data.get("node") == "tool":
             return f"ACT   {data.get('tool', 'tool')}"
+        if kind == "tool_call_start":
+            return f"RUN   {data.get('tool', 'tool')}"
         if kind == "model_route":
             return f"MODEL {data.get('tier', 'default')} -> {data.get('selected', '')}"
         if kind == "model_fallback":
@@ -395,6 +603,59 @@ class EvolvaTUI:
         try:
             if line == "/help":
                 self._add_system(TUI_HELP)
+            elif line == "/doctor":
+                diagnostics = self.agent.llm.diagnostics()
+                self._add_system(
+                    "Provider doctor\n"
+                    f"- configured: {'yes' if diagnostics['available'] else 'no'}\n"
+                    f"- mode: {diagnostics['mode']}\n"
+                    f"- endpoint: {diagnostics['endpoint']}\n"
+                    f"- model: {diagnostics['model']}\n"
+                    f"- timeout/retries: {diagnostics['timeout']}s/{diagnostics['retries']}\n"
+                    f"- network check: {'already running' if self.doctor_running else 'starting'}"
+                )
+                if not diagnostics["available"]:
+                    self._add_error("Provider preflight skipped: no credential is configured. Next: /config wizard")
+                elif not self.doctor_running:
+                    self.doctor_running = True
+                    if not self.busy:
+                        self.status = "Checking provider..."
+                    threading.Thread(target=self._worker_provider_doctor, daemon=True).start()
+            elif line == "/retry":
+                if not self.last_failed_input:
+                    self._add_system("No failed prompt is available to retry.")
+                else:
+                    self.busy = True
+                    self.status = "Retrying failed prompt..."
+                    self._launch_chat(self.last_failed_input)
+            elif line.startswith("/queue"):
+                action = line.removeprefix("/queue").strip()
+                if action == "clear":
+                    count = len(self.pending_inputs)
+                    self.pending_inputs.clear()
+                    self._add_system(f"Cleared {count} queued input(s).")
+                elif action:
+                    self._add_system("Usage: /queue | /queue clear")
+                elif not self.pending_inputs:
+                    self._add_system("Input queue is empty.")
+                else:
+                    rows = [f"Queued inputs ({len(self.pending_inputs)}):"]
+                    rows.extend(f"- {index}. {self._sanitize_display_line(item)[:160]}" for index, item in enumerate(self.pending_inputs, 1))
+                    self._add_system("\n".join(rows))
+            elif line.startswith("/permissions"):
+                requested = line.removeprefix("/permissions").strip()
+                if not requested:
+                    self._add_system(
+                        f"Permission mode: {self.permission_mode.value}\n"
+                        "Modes: ask, accept-edits, plan, bypass. Shift+Tab cycles modes."
+                    )
+                else:
+                    try:
+                        mode = self.set_permission_mode(requested)
+                    except ValueError:
+                        self._add_error("Unknown permission mode. Use ask, accept-edits, plan, or bypass.")
+                    else:
+                        self._add_system(f"Permission mode changed to `{mode.value}`.")
             elif line.startswith("/config"):
                 self._handle_config_command(line.removeprefix("/config").strip())
             elif line == "/cancel":
@@ -421,6 +682,36 @@ class EvolvaTUI:
                     self.busy = True
                     self.status = f"Resuming {run_id}..."
                     threading.Thread(target=self._worker_resume, args=(run_id,), daemon=True).start()
+            elif line.startswith("/rewind"):
+                requested = line.removeprefix("/rewind").strip()
+                if not requested:
+                    rewind_rows = self.agent.file_checkpoints.list(limit=20)
+                    if not rewind_rows:
+                        self._add_system("No file rewind checkpoints.")
+                    else:
+                        lines = ["File rewind checkpoints:"]
+                        lines.extend(f"- {row['run_id']} files={row['files']} {', '.join(row['paths'])}" for row in rewind_rows)
+                        lines.append("Preview with `/rewind show <run_id>`; restore with `/rewind apply <run_id>`.")
+                        self._add_system("\n".join(lines))
+                elif requested.startswith("show"):
+                    run_id = requested.removeprefix("show").strip() or "latest"
+                    preview = self.agent.file_checkpoints.preview(run_id)
+                    lines = [f"File rewind preview `{preview['run_id']}`:"]
+                    lines.extend(
+                        f"- {item['path']} ({'restore' if item['before_exists'] else 'remove created file'})"
+                        for item in preview["files"]
+                    )
+                    self._add_system("\n".join(lines))
+                elif requested.startswith("apply"):
+                    args = requested.removeprefix("apply").strip().split()
+                    force = "--force" in args
+                    run_id = next((item for item in args if item != "--force"), "latest")
+                    resolved = self.agent.file_checkpoints.resolve_run_id(run_id)
+                    self.busy = True
+                    self.status = f"Waiting to rewind {resolved}..."
+                    threading.Thread(target=self._worker_rewind, args=(resolved, force), daemon=True).start()
+                else:
+                    self._add_system("Usage: /rewind | /rewind show [run_id|latest] | /rewind apply [run_id|latest] [--force]")
             elif line == "/tools":
                 self._add_system(self.agent.tools.describe())
             elif line == "/skills":
@@ -484,6 +775,30 @@ class EvolvaTUI:
                     result = self.agent._call_tool("repo_index_search", {"query": rest.removeprefix("search ").strip()})
                 else:
                     self._add_system("Usage: /repo build | /repo status | /repo search <query>")
+                    return
+                self._add_system(result.output)
+            elif line.startswith("/rag"):
+                rest = line.removeprefix("/rag").strip()
+                namespace = self.agent.config.rag_namespace
+                if rest in {"", "status"}:
+                    result = self.agent._call_tool("rag_status", {"namespace": namespace})
+                elif rest.startswith("search "):
+                    result = self.agent._call_tool(
+                        "rag_search",
+                        {"query": rest.removeprefix("search ").strip(), "namespace": namespace, "limit": self.agent.config.rag_top_k},
+                    )
+                elif rest.startswith("ingest "):
+                    result = self.agent._call_tool(
+                        "rag_ingest",
+                        {"path": rest.removeprefix("ingest ").strip(), "namespace": namespace, "recursive": True, "prune": False},
+                    )
+                elif rest.startswith("delete "):
+                    result = self.agent._call_tool(
+                        "rag_delete",
+                        {"source": rest.removeprefix("delete ").strip(), "namespace": namespace},
+                    )
+                else:
+                    self._add_system("Usage: /rag status | /rag ingest <path> | /rag search <query> | /rag delete <source>")
                     return
                 self._add_system(result.output)
             elif line.startswith("/mcp"):
@@ -724,6 +1039,7 @@ class EvolvaTUI:
                 "Provider configuration\n"
                 f"- model: {self.agent.config.model}\n"
                 f"- base_url: {self.agent.config.base_url}\n"
+                f"- api_mode: {self.agent.config.llm_api_mode} (resolved: {self.agent.llm.api_mode})\n"
                 f"- api_key: {mask_secret(self.agent.config.api_key)}\n"
                 f"- temperature: {self.agent.config.temperature}\n"
                 f"- local file: {self.agent.config.runtime_config_file}\n\n"
@@ -731,6 +1047,7 @@ class EvolvaTUI:
                 "  /config wizard\n"
                 "  /config set model <name>\n"
                 "  /config set base_url <url>\n"
+                "  /config set api_mode <auto|chat|responses>\n"
                 "  /config set temperature <number>\n"
                 "  /config set api_key <key>\n"
                 "  /config clear api_key"
@@ -744,8 +1061,8 @@ class EvolvaTUI:
             return
         if value.startswith("clear "):
             key = value.removeprefix("clear ").strip()
-            if key not in {"api_key", "model", "base_url", "temperature"}:
-                self._add_system("Usage: /config clear api_key|model|base_url|temperature")
+            if key not in {"api_key", "model", "base_url", "api_mode", "temperature"}:
+                self._add_system("Usage: /config clear api_key|model|base_url|api_mode|temperature")
                 return
             data = remove_runtime_config_keys([key], self.agent.config.runtime_config_file)
             defaults = AgentConfig(root=self.agent.config.root)
@@ -755,6 +1072,8 @@ class EvolvaTUI:
                 self.agent.update_llm_config(model=defaults.model)
             elif key == "base_url":
                 self.agent.update_llm_config(base_url=defaults.base_url)
+            elif key == "api_mode":
+                self.agent.update_llm_config(api_mode=defaults.llm_api_mode)
             elif key == "temperature":
                 self.agent.update_llm_config(temperature=defaults.temperature)
             self._add_system(f"Cleared {key}. Remaining saved keys: {', '.join(data.keys()) or 'none'}")
@@ -771,8 +1090,8 @@ class EvolvaTUI:
             self._add_system("Usage: /config set <model|base_url|temperature|api_key> <value>")
             return
         key = key.strip()
-        if key not in {"api_key", "model", "base_url", "temperature"}:
-            self._add_system("Supported keys: model, base_url, api_key, temperature")
+        if key not in {"api_key", "model", "base_url", "api_mode", "temperature"}:
+            self._add_system("Supported keys: model, base_url, api_mode, api_key, temperature")
             return
         value: str | float = raw_value.strip()
         if key == "temperature":
@@ -784,6 +1103,8 @@ class EvolvaTUI:
             self.agent.update_llm_config(model=str(value))
         elif key == "base_url":
             self.agent.update_llm_config(base_url=str(value))
+        elif key == "api_mode":
+            self.agent.update_llm_config(api_mode=str(value))
         else:
             self.agent.update_llm_config(temperature=float(value))
         shown = mask_secret(str(value)) if key == "api_key" else value
@@ -898,6 +1219,25 @@ class EvolvaTUI:
         except Exception as exc:
             self.queue.put(("error", f"Tool error: {exc}"))
 
+    def _worker_rewind(self, run_id: str, force: bool) -> None:
+        try:
+            preview = self.agent.file_checkpoints.preview(run_id)
+            paths = [str(item["path"]) for item in preview["files"]]
+            answer = TUIConfirmation(self).ask_request(
+                {
+                    "tool": "rewind",
+                    "capabilities": ["write_file"],
+                    "summary": f"Restore {len(paths)} file(s) from run {run_id}: {', '.join(paths)}",
+                }
+            )
+            if answer not in {"once", "session", "automatic", "true"}:
+                self.queue.put(("system", f"File rewind `{run_id}` was denied."))
+                return
+            report = self.agent.rewind(run_id, force=force)
+            self.queue.put(("system", report.render()))
+        except Exception as exc:
+            self.queue.put(("error", TUIFailure.from_exception(exc, context="Rewind")))
+
     def _worker_loop(self, loop_id: str) -> None:
         try:
             result = LoopRunner(self.agent).run(loop_id)
@@ -948,38 +1288,73 @@ class EvolvaTUI:
                 if result.tool_logs:
                     self.tool_logs.extend(result.tool_logs)
                 self._add_agent(result.answer)
-                self.busy = False
-                self.current_cancellation = None
-                self.status = "Ready"
+                self.last_failed_input = ""
+                self.current_stream_text = ""
+                self._finish_active()
+            elif kind == "agent_stream_reset":
+                self.current_stream_text = ""
+            elif kind == "agent_delta":
+                self.current_stream_text = (self.current_stream_text + str(payload))[-20_000:]
+                self.status = "Streaming response..."
             elif kind == "agent_event":
                 rendered = str(payload)
                 self.tool_logs.append(rendered)
                 self.status = rendered[:160]
+            elif kind == "doctor_result":
+                report: dict[str, Any] = payload
+                request_id = str(report.get("request_id") or "not returned")
+                response_model = str(report.get("response_model") or report.get("model") or "unknown")
+                self._add_system(
+                    "Provider preflight passed\n"
+                    f"- endpoint: {report.get('endpoint', '')}\n"
+                    f"- mode/model: {report.get('mode', '')} / {response_model}\n"
+                    f"- latency: {report.get('latency_ms', 0)}ms\n"
+                    f"- request_id: {request_id}"
+                )
+                self.agent.tracer.event(
+                    "provider_probe",
+                    {"ok": True, "mode": report.get("mode"), "latency_ms": report.get("latency_ms", 0)},
+                )
+                self.doctor_running = False
+                if not self.busy:
+                    self.status = "Ready"
+            elif kind == "doctor_error":
+                failure = payload if isinstance(payload, TUIFailure) else TUIFailure.from_exception(RuntimeError(str(payload)))
+                self._add_error("Provider preflight failed\n" + failure.render() + "\nActions: /doctor · /config wizard")
+                self.agent.tracer.event(
+                    "provider_probe",
+                    {"ok": False, "kind": failure.kind, "status_code": failure.status_code},
+                )
+                self.doctor_running = False
+                if not self.busy:
+                    self.status = f"{failure.kind.upper()} ERROR"
             elif kind == "tool_result":
                 name, ok, output = payload
                 prefix = f"TOOL {name} -> ok={ok}"
                 self.tool_logs.append(prefix + "\n" + output)
                 self._add_system(prefix + "\n" + output)
-                self.busy = False
-                self.current_cancellation = None
-                self.status = "Ready"
+                self._finish_active()
             elif kind == "loop_result":
                 rendered = render_loop_result(payload)
                 self.tool_logs.append(rendered)
                 self._add_system(rendered)
-                self.busy = False
-                self.current_cancellation = None
-                self.status = "Ready"
+                self._finish_active()
             elif kind == "system":
                 self._add_system(str(payload))
-                self.busy = False
-                self.current_cancellation = None
-                self.status = "Ready"
+                self._finish_active()
             elif kind == "error":
-                self._add_error(str(payload))
+                failure = payload if isinstance(payload, TUIFailure) else TUIFailure.from_exception(RuntimeError(str(payload)))
+                self.last_failed_input = failure.prompt or self.last_failed_input
+                partial = self._visible_stream_text()
+                suffix = f"\n\nPartial response:\n{partial}" if partial else ""
+                self._add_error(failure.render() + suffix)
+                self.current_stream_text = ""
                 self.busy = False
                 self.current_cancellation = None
-                self.status = "Error"
+                self.active_input = ""
+                self.run_started_at = None
+                self.status = "Error" if failure.kind == "runtime" else f"{failure.kind.upper()} ERROR"
+                self._start_next_queued()
 
     def _add_user(self, text: str) -> None:
         self.messages.append(ChatLine("You", text, self._now()))
@@ -992,6 +1367,12 @@ class EvolvaTUI:
 
     def _add_error(self, text: str) -> None:
         self.messages.append(ChatLine("Error", text, self._now()))
+
+    def _visible_stream_text(self) -> str:
+        text = self.current_stream_text.lstrip()
+        if not text or text.startswith("{") or text.startswith("```json"):
+            return ""
+        return self.current_stream_text
 
     def _now(self) -> str:
         return time.strftime("%H:%M:%S")
@@ -1084,12 +1465,8 @@ class EvolvaTUI:
         state = "THINKING" if self.busy else "READY"
         if self.status and self.status not in {"Ready", "ready", ""}:
             state = self.status
-        left = f"  {state} · {self._provider_label()} · {self._model_label()} · tools:{'on' if self.show_tools else 'off'}"
-        right = f"{self._token_estimate()} tokens  "
-        line = left
-        available = max(0, w - len(right) - 1)
-        self.stdscr.addnstr(y, 0, line[:available].ljust(available), available, self._color(7))
-        self.stdscr.addnstr(y, max(0, w - len(right) - 1), right[: max(0, w - 1)], max(0, min(len(right), w - 1)), self._color(7))
+        line = "  " + self._render_status(state, max(0, w - 3), show_tools=self.show_tools)
+        self.stdscr.addnstr(y, 0, line.ljust(max(0, w - 1)), max(0, w - 1), self._color(7))
 
     def _draw_input(self, y: int, w: int) -> None:
         self.stdscr.addnstr(y, 0, "─" * max(0, w - 1), w - 1, self._color(7))
@@ -1180,24 +1557,89 @@ class EvolvaTUI:
         # Fast local approximation until the provider returns exact usage.
         return max(0, len(text) // 4)
 
+    def _git_status(self) -> tuple[str, bool]:
+        now = time.monotonic()
+        if now - self._git_cache_at >= 2.0 and not self._git_refreshing:
+            self._git_refreshing = True
+            self._git_cache_at = now
+            threading.Thread(target=self._refresh_git_status, daemon=True).start()
+        return self._git_cache
+
+    def _refresh_git_status(self) -> None:
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(self.agent.config.root), "status", "--short", "--branch", "--untracked-files=normal"],
+                text=True,
+                capture_output=True,
+                timeout=1.0,
+                check=False,
+            )
+            lines = proc.stdout.splitlines() if proc.returncode == 0 else []
+            if not lines or not lines[0].startswith("## "):
+                self._git_cache = ("no-git", False)
+            else:
+                branch = lines[0][3:].split("...", 1)[0]
+                for prefix in ("No commits yet on ", "Initial commit on "):
+                    if branch.startswith(prefix):
+                        branch = branch.removeprefix(prefix)
+                self._git_cache = (branch.strip() or "detached", len(lines) > 1)
+        except (OSError, subprocess.SubprocessError):
+            self._git_cache = ("git?", False)
+        finally:
+            self._git_cache_at = time.monotonic()
+            self._git_refreshing = False
+
+    def _context_percent(self) -> int:
+        used = sum(len(str(message.get("content", ""))) for message in self.agent.history[-8:])
+        limit = max(1, int(self.agent.config.prompt_history_max_chars))
+        return min(100, int(used * 100 / limit))
+
+    def _estimated_cost(self) -> float:
+        usage = self.agent.last_llm_usage if isinstance(self.agent.last_llm_usage, dict) else {}
+        input_tokens = float(usage.get("input_tokens", usage.get("prompt_tokens", 0)) or 0)
+        output_tokens = float(usage.get("output_tokens", usage.get("completion_tokens", 0)) or 0)
+        return (
+            input_tokens * self.agent.config.llm_input_cost_per_million
+            + output_tokens * self.agent.config.llm_output_cost_per_million
+        ) / 1_000_000
+
+    def _render_status(self, state: str, width: int, *, show_tools: bool) -> str:
+        branch, dirty = self._git_status()
+        session = self.agent.active_session.name.replace("·", "-")[:14]
+        model = self._model_label()[:20]
+        segments = [
+            state[:24],
+            f"perm:{self.permission_mode.value}",
+            f"git:{branch[:16]}{'*' if dirty else ''}",
+            f"s:{session}",
+            f"m:{model}",
+            f"ctx:{self._context_percent()}%",
+        ]
+        if self.busy and self.run_started_at is not None:
+            segments.append(f"run:{max(0, int(time.monotonic() - self.run_started_at))}s")
+        segments.extend([f"q:{len(self.pending_inputs)}", f"{self._token_estimate()} tok", f"tools:{'on' if show_tools else 'off'}"])
+        cost = self._estimated_cost()
+        if cost > 0:
+            segments.append(f"${cost:.4f}")
+        for prefix in ("s:", "git:", "ctx:", "$"):
+            if len(" · ".join(segments)) <= width:
+                break
+            segments = [segment for segment in segments if not segment.startswith(prefix)]
+        rendered = " · ".join(segments)
+        if len(rendered) > width:
+            rendered = rendered[: max(0, width - 1)] + ("…" if width else "")
+        return rendered
+
 
 if TEXTUAL_AVAILABLE:
 
     class EvolvaLog(RichLog):  # type: ignore[misc]
-        """Read-only log panel that never steals focus from the command input."""
+        """Scrollable transcript panel; printable keys are routed back to input."""
 
-        can_focus = False
+        can_focus = True
 
     class EvolvaInput(Static):  # type: ignore[misc]
-        """Small self-rendered command line with robust CJK/IME display.
-
-        Some terminals used with Textual's stock ``Input`` accept Chinese IME
-        commits but fail to render the committed text in the input field. Evolva
-        keeps the Textual layout while owning the final input rendering here:
-        all printable key events are appended to a plain Python string and the
-        visible line is re-rendered as Static content. This makes Chinese text
-        display deterministic in macOS Terminal/iTerm style environments.
-        """
+        """IME-safe multiline command editor with deterministic local state."""
 
         can_focus = True
 
@@ -1207,7 +1649,9 @@ if TEXTUAL_AVAILABLE:
                 color: #F3E8D0;
                 background: #0C0B09;
                 border: round #D9B762;
-                height: 3;
+                height: auto;
+                min-height: 3;
+                max-height: 6;
                 width: 100%;
                 padding: 0 2;
             }
@@ -1227,11 +1671,28 @@ if TEXTUAL_AVAILABLE:
                 self.input = input_widget
                 self.value = value
 
+        class Changed(Message):  # type: ignore[misc]
+            def __init__(self, input_widget: "EvolvaInput", value: str):
+                super().__init__()
+                self.input = input_widget
+                self.value = value
+
+        class CompletionRequested(Message):  # type: ignore[misc]
+            def __init__(self, input_widget: "EvolvaInput", value: str):
+                super().__init__()
+                self.input = input_widget
+                self.value = value
+
         def __init__(self, placeholder: str = "", **kwargs: Any):
             super().__init__("", **kwargs)
             self.placeholder = placeholder
             self.value = ""
+            self.cursor_position = 0
             self.cursor_visible = True
+            self.history: list[str] = []
+            self.history_index: int | None = None
+            self.history_draft = ""
+            self._undo: list[tuple[str, int]] = []
 
         def on_mount(self) -> None:
             self._render_value()
@@ -1242,43 +1703,236 @@ if TEXTUAL_AVAILABLE:
         async def _on_key(self, event: Any) -> None:
             character = getattr(event, "character", None)
             key = getattr(event, "key", "")
-            if key in {"enter", "ctrl+j"} or character in {"\n", "\r"}:
+            try:
+                host_app = self.app
+            except Exception:
+                host_app = None
+            runtime = getattr(host_app, "runtime", None)
+            if runtime is not None and runtime.confirmation_event is not None:
+                answer = character or (key if len(key) == 1 else "")
+                if answer.lower() in {"y", "a", "n"} or key in {"escape", "enter"}:
+                    scope = "once" if answer.lower() == "y" else "session" if answer.lower() == "a" else "deny"
+                    runtime.resolve_approval(scope)
+                    event.stop()
+                    event.prevent_default()
+                    return
+            if key in {"shift+tab", "backtab"}:
+                action = getattr(host_app, "action_cycle_permissions", None)
+                if callable(action):
+                    action()
+                    event.stop()
+                    event.prevent_default()
+                    return
+            if key in {"ctrl+j", "shift+enter"}:
+                event.stop()
+                event.prevent_default()
+                self.insert_text("\n")
+                return
+            if key == "enter" or character in {"\n", "\r"}:
                 event.stop()
                 event.prevent_default()
                 value = self.value
                 self.value = ""
+                self.cursor_position = 0
+                self.history_index = None
+                self.history_draft = ""
+                self._undo.clear()
                 self._render_value()
+                self._post_changed()
                 self.post_message(self.Submitted(self, value))
                 return
             if key in {"backspace", "ctrl+h"} or character in {"\b", "\x7f"}:
                 event.stop()
                 event.prevent_default()
-                self.value = self.value[:-1]
-                self._render_value()
+                if self.cursor_position > 0:
+                    self._remember_undo()
+                    self.value = self.value[: self.cursor_position - 1] + self.value[self.cursor_position :]
+                    self.cursor_position -= 1
+                    self._changed()
+                return
+            if key == "delete":
+                event.stop()
+                event.prevent_default()
+                if self.cursor_position < len(self.value):
+                    self._remember_undo()
+                    self.value = self.value[: self.cursor_position] + self.value[self.cursor_position + 1 :]
+                    self._changed()
+                return
+            if key in {"left", "ctrl+b"}:
+                self.cursor_position = max(0, self.cursor_position - 1)
+                self._consume_and_render(event)
+                return
+            if key in {"right", "ctrl+f"}:
+                self.cursor_position = min(len(self.value), self.cursor_position + 1)
+                self._consume_and_render(event)
+                return
+            if key in {"home", "ctrl+a"}:
+                line_start = self.value.rfind("\n", 0, self.cursor_position) + 1
+                self.cursor_position = line_start
+                self._consume_and_render(event)
+                return
+            if key in {"end", "ctrl+e"}:
+                line_end = self.value.find("\n", self.cursor_position)
+                self.cursor_position = len(self.value) if line_end < 0 else line_end
+                self._consume_and_render(event)
+                return
+            if key == "ctrl+left":
+                self.cursor_position = self._previous_word(self.cursor_position)
+                self._consume_and_render(event)
+                return
+            if key == "ctrl+right":
+                self.cursor_position = self._next_word(self.cursor_position)
+                self._consume_and_render(event)
+                return
+            if key == "ctrl+w":
+                event.stop()
+                event.prevent_default()
+                start = self._previous_word(self.cursor_position)
+                if start != self.cursor_position:
+                    self._remember_undo()
+                    self.value = self.value[:start] + self.value[self.cursor_position :]
+                    self.cursor_position = start
+                    self._changed()
+                return
+            if key == "ctrl+u":
+                event.stop()
+                event.prevent_default()
+                start = self.value.rfind("\n", 0, self.cursor_position) + 1
+                if start != self.cursor_position:
+                    self._remember_undo()
+                    self.value = self.value[:start] + self.value[self.cursor_position :]
+                    self.cursor_position = start
+                    self._changed()
+                return
+            if key == "ctrl+k":
+                event.stop()
+                event.prevent_default()
+                end = self.value.find("\n", self.cursor_position)
+                end = len(self.value) if end < 0 else end
+                if end != self.cursor_position:
+                    self._remember_undo()
+                    self.value = self.value[: self.cursor_position] + self.value[end:]
+                    self._changed()
+                return
+            if key == "ctrl+z":
+                event.stop()
+                event.prevent_default()
+                if self._undo:
+                    self.value, self.cursor_position = self._undo.pop()
+                    self._changed()
+                return
+            if key == "up":
+                self._history_up()
+                self._consume_and_render(event)
+                return
+            if key == "down":
+                self._history_down()
+                self._consume_and_render(event)
+                return
+            if key == "tab":
+                event.stop()
+                event.prevent_default()
+                self.post_message(self.CompletionRequested(self, self.value))
                 return
             if key == "escape":
                 event.stop()
                 event.prevent_default()
-                self.value = ""
-                self._render_value()
+                if self.value:
+                    self._remember_undo()
+                    self.value = ""
+                    self.cursor_position = 0
+                    self.history_index = None
+                    self._changed()
                 return
             text = character if character and character.isprintable() else key if len(key) == 1 and key.isprintable() else ""
             if text:
                 event.stop()
                 event.prevent_default()
-                self.value += text
-                self._render_value()
+                self.insert_text(text)
 
-        def set_value(self, value: str) -> None:
+        def set_value(self, value: str, *, cursor: int | None = None) -> None:
             """Set the visible command value."""
 
             self.value = value
+            self.cursor_position = len(value) if cursor is None else max(0, min(len(value), cursor))
+            self.history_index = None
+            self._changed()
+
+        def insert_text(self, text: str) -> None:
+            if not text:
+                return
+            self._remember_undo()
+            self.value = self.value[: self.cursor_position] + text + self.value[self.cursor_position :]
+            self.cursor_position += len(text)
+            self.history_index = None
+            self._changed()
+
+        def push_history(self, value: str) -> None:
+            value = value.strip()
+            if value and (not self.history or self.history[-1] != value):
+                self.history.append(value)
+                del self.history[:-200]
+            self.history_index = None
+            self.history_draft = ""
+
+        def _history_up(self) -> None:
+            if not self.history:
+                return
+            if self.history_index is None:
+                self.history_draft = self.value
+                self.history_index = len(self.history) - 1
+            else:
+                self.history_index = max(0, self.history_index - 1)
+            self.value = self.history[self.history_index]
+            self.cursor_position = len(self.value)
+
+        def _history_down(self) -> None:
+            if self.history_index is None:
+                return
+            self.history_index += 1
+            if self.history_index >= len(self.history):
+                self.history_index = None
+                self.value = self.history_draft
+            else:
+                self.value = self.history[self.history_index]
+            self.cursor_position = len(self.value)
+
+        def _remember_undo(self) -> None:
+            self._undo.append((self.value, self.cursor_position))
+            del self._undo[:-100]
+
+        def _previous_word(self, position: int) -> int:
+            while position > 0 and self.value[position - 1].isspace():
+                position -= 1
+            while position > 0 and not self.value[position - 1].isspace():
+                position -= 1
+            return position
+
+        def _next_word(self, position: int) -> int:
+            while position < len(self.value) and not self.value[position].isspace():
+                position += 1
+            while position < len(self.value) and self.value[position].isspace():
+                position += 1
+            return position
+
+        def _consume_and_render(self, event: Any) -> None:
+            event.stop()
+            event.prevent_default()
             self._render_value()
+
+        def _changed(self) -> None:
+            self._render_value()
+            self._post_changed()
+
+        def _post_changed(self) -> None:
+            if self.is_mounted:
+                self.post_message(self.Changed(self, self.value))
 
         def _render_value(self) -> None:
             if self.value:
-                safe_value = self.value.replace("[", "\\[")
-                content = f"[bold #FFF5DB]You ›[/] {safe_value}[#F2C96B]▌[/]"
+                before = self.value[: self.cursor_position].replace("[", "\\[")
+                after = self.value[self.cursor_position :].replace("[", "\\[")
+                content = f"[bold #FFF5DB]You ›[/] {before}[reverse #F2C96B] [/]{after}"
             elif self.has_focus:
                 content = f"[dim]{self.placeholder}[/] [#F2C96B]▌[/]"
             else:
@@ -1301,29 +1955,31 @@ if TEXTUAL_AVAILABLE:
         }
         #shell {
             height: 100%;
-            padding: 1 2;
+            padding: 0 1;
         }
         #brand {
-            height: 8;
+            height: 3;
             border: round #D9B762;
-            padding: 0 2;
+            padding: 0 1;
             background: #0C0B09;
             color: #D9B762;
         }
         #main {
             height: 1fr;
-            margin-top: 1;
         }
         #chat_panel {
             width: 2fr;
             border: round #3A2A10;
             background: #0A0A09;
         }
+        #chat_panel.hidden {
+            display: none;
+        }
         #tool_panel {
             width: 1fr;
             border: round #3A2A10;
             background: #0A0A09;
-            margin-left: 2;
+            margin-left: 1;
         }
         #tool_panel.hidden {
             display: none;
@@ -1338,14 +1994,45 @@ if TEXTUAL_AVAILABLE:
             scrollbar-color: #D9B762;
             scrollbar-background: #11100D;
         }
+        #streaming_answer {
+            height: auto;
+            max-height: 8;
+            padding: 0 1;
+            border-left: heavy #D9B762;
+            background: #0C0B09;
+            color: #FFF5DB;
+        }
+        #streaming_answer.hidden {
+            display: none;
+        }
         #status {
             height: 1;
             color: #A7A096;
-            margin-top: 1;
+        }
+        #approval {
+            height: auto;
+            max-height: 5;
+            padding: 0 1;
+            border-left: heavy #F2C96B;
+            background: #1A1307;
+            color: #FFF5DB;
+        }
+        #approval.hidden {
+            display: none;
+        }
+        #command_palette {
+            height: auto;
+            max-height: 7;
+            padding: 0 2;
+            border-left: heavy #6C5A34;
+            background: #0C0B09;
+            color: #D8D0BF;
+        }
+        #command_palette.hidden {
+            display: none;
         }
         #thinking {
             height: 2;
-            margin-top: 1;
             padding: 0 1;
             border-left: heavy #D9B762;
             background: #0C0B09;
@@ -1359,7 +2046,6 @@ if TEXTUAL_AVAILABLE:
             border: none;
         }
         #input {
-            margin-top: 1;
             border: round #D9B762;
             background: #0C0B09;
             color: #FFF5DB;
@@ -1367,13 +2053,16 @@ if TEXTUAL_AVAILABLE:
         """
 
         BINDINGS = [
-            Binding("ctrl+c", "quit", "Quit"),
+            Binding("ctrl+c", "interrupt", "Cancel"),
+            Binding("ctrl+d", "request_exit", "Exit"),
             Binding("f2", "model", "Model"),
             Binding("f4", "config", "Config"),
             Binding("ctrl+r", "traces", "Traces"),
             Binding("ctrl+x", "context", "Context"),
             Binding("ctrl+t", "toggle_tools", "Tools"),
-            Binding("ctrl+k", "cancel", "Cancel run"),
+            Binding("shift+tab", "cycle_permissions", "Permissions"),
+            Binding("pageup", "chat_page_up", "Older"),
+            Binding("pagedown", "chat_page_down", "Newer"),
         ]
 
         THINKING_FRAMES = ("✢", "✣", "✤", "✥", "✦", "✧", "✶", "✷", "✸", "✹", "✺", "✽")
@@ -1395,6 +2084,9 @@ if TEXTUAL_AVAILABLE:
             self._thinking_started_at: float | None = None
             self._last_tool_log: str | None = None
             self._rendered_tool_logs = 0
+            self._compact_layout = False
+            self._compact_tool_view = False
+            self._exit_armed_until = 0.0
 
         def compose(self) -> ComposeResult:
             with Container(id="shell"):
@@ -1403,11 +2095,14 @@ if TEXTUAL_AVAILABLE:
                 with Horizontal(id="main"):
                     with Vertical(id="chat_panel"):
                         yield Static("Conversation", classes="panel_title")
+                        yield Static("", id="streaming_answer", classes="hidden")
                         yield EvolvaLog(id="chat", wrap=True, highlight=True, markup=True)
                     with Vertical(id="tool_panel", classes="" if self.show_tools else "hidden"):
                         yield Static("Trace / Tool Stream", classes="panel_title")
                         yield EvolvaLog(id="tools", wrap=True, highlight=True, markup=True)
                 yield Static("", id="thinking", classes="hidden")
+                yield Static("", id="approval", classes="hidden")
+                yield Static("", id="command_palette", classes="hidden")
                 yield Static("", id="status")
                 yield EvolvaInput(placeholder="You › ask Evolva, or type /help", id="input")
                 yield Footer()
@@ -1419,11 +2114,15 @@ if TEXTUAL_AVAILABLE:
             self.set_focus(input_widget)
             input_widget.focus()
             self.call_after_refresh(input_widget.focus)
+            self._apply_responsive_layout()
             self._write_chat("[dim]Evolva is ready. Use /config wizard, /repo build, /dream, /loop, /trace, or /help.[/]")
             if not self.runtime.agent.llm.available:
                 self._write_chat("[dim]local mode · configure a provider with /config wizard or F4.[/]")
             self.set_interval(0.1, self._drain_runtime_queue)
             self._refresh_status()
+
+        def on_resize(self, _event: Any) -> None:
+            self._apply_responsive_layout()
 
         async def on_key(self, event: Any) -> None:
             """Keep typing routed to the command line even if a panel gets focus.
@@ -1435,6 +2134,17 @@ if TEXTUAL_AVAILABLE:
             """
 
             input_widget = self.query_one("#input", EvolvaInput)
+            if self.runtime.confirmation_event is not None:
+                key = getattr(event, "key", "")
+                character = getattr(event, "character", None)
+                answer = character or (key if len(key) == 1 else "")
+                if answer.lower() in {"y", "a", "n"} or key in {"escape", "enter"}:
+                    scope = "once" if answer.lower() == "y" else "session" if answer.lower() == "a" else "deny"
+                    self.runtime.resolve_approval(scope)
+                    event.stop()
+                    event.prevent_default()
+                    self._refresh_status()
+                    return
             if self.focused is input_widget:
                 return
             key = getattr(event, "key", "")
@@ -1458,18 +2168,42 @@ if TEXTUAL_AVAILABLE:
                 return
             input_widget = self.query_one("#input", EvolvaInput)
             input_widget.focus()
-            input_widget.set_value(input_widget.value + text.replace("\r\n", "\n"))
+            input_widget.insert_text(text.replace("\r\n", "\n").replace("\r", "\n"))
             event.stop()
             event.prevent_default()
+
+        def on_evolva_input_changed(self, event: EvolvaInput.Changed) -> None:
+            self._refresh_command_palette(event.value)
+
+        def on_evolva_input_completion_requested(self, event: EvolvaInput.CompletionRequested) -> None:
+            value = event.value
+            if not value.startswith("/") or " " in value:
+                return
+            matches = [item for item in SLASH_COMMANDS if item.name.startswith(value)]
+            if len(matches) == 1:
+                item = matches[0]
+                event.input.set_value(item.name + (" " if item.takes_argument else ""))
+            elif matches:
+                common = os.path.commonprefix([item.name for item in matches])
+                if len(common) > len(value):
+                    event.input.set_value(common)
+                self._refresh_command_palette(event.input.value)
 
         def on_evolva_input_submitted(self, event: EvolvaInput.Submitted) -> None:
             line = event.value.strip()
             if not line:
                 return
+            if self.runtime.confirmation_event is not None:
+                scope = "once" if line.lower() in {"y", "yes"} else "session" if line.lower() in {"a", "always"} else "deny"
+                self.runtime.resolve_approval(scope)
+                self._refresh_status()
+                return
             if line in {"/exit", "/quit"}:
-                self.exit()
+                self.action_request_exit()
                 return
             input_widget = self.query_one("#input", EvolvaInput)
+            input_widget.push_history(self.runtime._sanitize_display_line(line))
+            self._refresh_command_palette("")
             if self.runtime.config_wizard is not None:
                 wizard = self.runtime.config_wizard
                 fields = wizard.get("fields", [])
@@ -1487,7 +2221,17 @@ if TEXTUAL_AVAILABLE:
                     self.runtime.cancel_active()
                     self._refresh_status()
                     return
-                self._write_chat("[yellow]A run is already active. Wait for it to finish before submitting another command.[/]")
+                if line.startswith("/queue"):
+                    self.runtime._handle_command(line)
+                    self._flush_runtime_messages()
+                    self._refresh_status()
+                    return
+                depth = self.runtime.enqueue_input(line)
+                self._write_chat(
+                    f"[bold white]You ›[/] {self.runtime._sanitize_display_line(line)} "
+                    f"[dim](queued #{depth})[/]"
+                )
+                self._refresh_status()
                 return
             self._write_chat(f"[bold white]You ›[/] {self.runtime._sanitize_display_line(line)}")
             if line == "/config wizard":
@@ -1524,10 +2268,12 @@ if TEXTUAL_AVAILABLE:
             self._flush_runtime_messages()
 
         def action_toggle_tools(self) -> None:
-            self.show_tools = not self.show_tools
-            self.runtime.show_tools = self.show_tools
-            panel = self.query_one("#tool_panel")
-            panel.set_class(not self.show_tools, "hidden")
+            if self._compact_layout:
+                self._compact_tool_view = not self._compact_tool_view
+            else:
+                self.show_tools = not self.show_tools
+                self.runtime.show_tools = self.show_tools
+            self._apply_responsive_layout()
             self._refresh_status()
 
         def action_cancel(self) -> None:
@@ -1535,25 +2281,80 @@ if TEXTUAL_AVAILABLE:
             self._flush_runtime_messages()
             self._refresh_status()
 
+        def action_interrupt(self) -> None:
+            editor = self.query_one("#input", EvolvaInput)
+            if self.runtime.busy:
+                self.runtime.cancel_active()
+                self._flush_runtime_messages()
+            elif editor.value:
+                editor.set_value("")
+                self.runtime.status = "Draft cleared."
+            else:
+                self.runtime.status = "No active run. Use Ctrl+D or /exit to leave."
+            self._refresh_status()
+
+        def action_request_exit(self) -> None:
+            editor = self.query_one("#input", EvolvaInput)
+            has_work = self.runtime.busy or bool(editor.value) or bool(self.runtime.pending_inputs)
+            now = time.monotonic()
+            if has_work and now > self._exit_armed_until:
+                self._exit_armed_until = now + 3.0
+                self.runtime.status = "Unsaved input or work is active. Press Ctrl+D or /exit again to exit."
+                self._write_chat("[yellow]Exit not confirmed: active work, a draft, or queued input would be abandoned.[/]")
+                self._refresh_status()
+                return
+            self.exit()
+
+        def action_cycle_permissions(self) -> None:
+            mode = self.runtime.set_permission_mode(self.runtime.permission_mode.next())
+            self._write_chat(f"[dim]Permission mode: {mode.value}[/]")
+            self._refresh_status()
+
+        def action_chat_page_up(self) -> None:
+            target = "#tools" if self._compact_layout and self._compact_tool_view else "#chat"
+            self.query_one(target, EvolvaLog).scroll_page_up(animate=False)
+
+        def action_chat_page_down(self) -> None:
+            target = "#tools" if self._compact_layout and self._compact_tool_view else "#chat"
+            self.query_one(target, EvolvaLog).scroll_page_down(animate=False)
+
+        def _apply_responsive_layout(self) -> None:
+            compact = self.size.width < 100 or self.size.height < 28
+            if not compact:
+                self._compact_tool_view = False
+            self._compact_layout = compact
+            self.query_one("#chat_panel").set_class(compact and self._compact_tool_view, "hidden")
+            self.query_one("#tool_panel").set_class(
+                (compact and not self._compact_tool_view) or (not compact and not self.show_tools),
+                "hidden",
+            )
+            self.query_one("#brand", Static).update(self._brand_text())
+
+        def _refresh_command_palette(self, value: str) -> None:
+            palette = self.query_one("#command_palette", Static)
+            if not value.startswith("/") or " " in value:
+                palette.set_class(True, "hidden")
+                palette.update("")
+                return
+            matches = [item for item in SLASH_COMMANDS if item.name.startswith(value)][:6]
+            if not matches:
+                palette.set_class(True, "hidden")
+                palette.update("")
+                return
+            palette.set_class(False, "hidden")
+            palette.update("\n".join(f"[bold #F2C96B]{item.name}[/]  [dim]{item.description}[/]" for item in matches))
+
         def _brand_text(self) -> str:
             version = self.runtime._project_version()
             provider = self.runtime._provider_label()
             model = self.runtime._model_label()
-            subtitle = f"{provider}_{model}" if provider != "local rule-mode" else "local_rule-mode"
-            cwd = self.runtime._path_label(92)
-            return "\n".join(
-                [
-                    "╭───────●   E V O L A  Agent Workbench  v" + version,
-                    "│  ╭───●   " + subtitle,
-                    "│  ╰───●   " + cwd,
-                    "●──╮       Trace · Eval · Dream · Loop · MCP · Memory · Guardrails",
-                    "│  ╰───●   /model  /mcp  /trace context latest  /loop run dream-loop",
-                    "╰───────●   F2 model · F4 config · Ctrl+R trace · Ctrl+X context",
-                ]
-            )
+            width = max(30, self.size.width - 8)
+            cwd = self.runtime._path_label(max(12, width // 3))
+            return f"[bold #F2C96B]E V O L A[/]  v{version} · {provider}/{model} · {cwd}"
 
         def _drain_runtime_queue(self) -> None:
             self.runtime._drain_queue()
+            self._sync_streaming_answer()
             if self.runtime.tool_logs:
                 tools = self.query_one("#tools", EvolvaLog)
                 for tool_log in self.runtime.tool_logs[self._rendered_tool_logs :]:
@@ -1561,6 +2362,17 @@ if TEXTUAL_AVAILABLE:
                 self._rendered_tool_logs = len(self.runtime.tool_logs)
             self._flush_runtime_messages()
             self._refresh_status()
+
+        def _sync_streaming_answer(self) -> None:
+            widget = self.query_one("#streaming_answer", Static)
+            text = self.runtime._visible_stream_text()
+            if text:
+                widget.set_class(False, "hidden")
+                safe = text.replace("[", "\\[")
+                widget.update("[bold #D9B762]Evolva[/]\n" + safe + "[#F2C96B]▌[/]")
+            else:
+                widget.set_class(True, "hidden")
+                widget.update("")
 
         def _flush_runtime_messages(self) -> None:
             for msg in self.runtime.messages[self._printed_messages :]:
@@ -1590,6 +2402,13 @@ if TEXTUAL_AVAILABLE:
 
         def _refresh_status(self) -> None:
             thinking = self.query_one("#thinking", Static)
+            approval = self.query_one("#approval", Static)
+            if self.runtime.confirmation_prompt:
+                approval.set_class(False, "hidden")
+                approval.update("[bold #F2C96B]Approval required[/]\n" + self.runtime.confirmation_prompt)
+            else:
+                approval.set_class(True, "hidden")
+                approval.update("")
             if self.runtime.busy:
                 thinking.set_class(False, "hidden")
                 thinking.update(self._thinking_line())
@@ -1602,7 +2421,11 @@ if TEXTUAL_AVAILABLE:
                 state = "READY"
             if self.runtime.status and self.runtime.status not in {"Ready", "ready", "thinking", ""}:
                 state = self.runtime.status
-            status = f"{state} · {self.runtime._provider_label()} · {self.runtime._model_label()} · tools:{'on' if self.show_tools else 'off'} · {self.runtime._token_estimate()} tokens"
+            status = self.runtime._render_status(
+                str(state),
+                max(20, self.size.width - 4),
+                show_tools=self._compact_tool_view if self._compact_layout else self.show_tools,
+            )
             self.query_one("#status", Static).update(status)
 
 else:

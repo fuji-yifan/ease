@@ -63,11 +63,16 @@ Inside the TUI, run `/config wizard` to connect any OpenAI-compatible model. Wit
 ```text
 /config wizard             Configure model, base_url, api_key, and temperature
 /repo build                Index the current repository
+/rag ingest docs           Incrementally ingest local knowledge documents
+/rag status                Inspect sources, chunks, and retrieval backend
 Review this repository     Start a task
 /trace list                Inspect execution records
 /session list              List persisted sessions
 /resume                    List and continue interrupted agent runs
-/cancel                    Stop the active task, or press Ctrl+K
+/doctor                    Check the Provider endpoint, protocol, and credentials
+/permissions               Inspect or change the permission mode
+/cancel                    Stop the active task, or press Ctrl+C
+/rewind                    Preview the latest run's file checkpoint
 ```
 
 Runtime state lives under `.evolva/`, separate from source code. Set `EVOLVA_RUNTIME_HOME` to place it on a dedicated volume.
@@ -79,6 +84,7 @@ Runtime state lives under `.evolva/`, separate from source code. Set `EVOLVA_RUN
 | Use case | What Evolva provides | Entry |
 | --- | --- | --- |
 | Understand a repository | File, symbol, reference, and pluggable semantic retrieval | `/repo` |
+| Retrieve knowledge | Intent routing, hybrid recall, memory fusion, and traceable citations | `/rag` |
 | Execute work | Dynamic tool selection, native tool calls, conflict-aware patches, diffs, and tests | Chat / `/run` |
 | Run complex processes | Recoverable workflows and quality-gated loops | `/workflow` / `/loop` |
 | Coordinate roles | Task Router, dependency DAGs, bounded sub-agents, conflict detection, and synthesis | `/agents` |
@@ -93,11 +99,26 @@ Runtime state lives under `.evolva/`, separate from source code. Set `EVOLVA_RUN
 
 The runtime has three main lanes:
 
-1. **Reasoning & State**: TUI, Core, Session, Context, and Repo Index organize task context by relevance and budget.
+1. **Reasoning & State**: TUI, Core, Session, Context, RAG, and Repo Index organize task context by intent, relevance, and budget.
 2. **Guarded Execution**: calls pass through policy, approval, and sandbox controls; production command execution requires strong isolation.
 3. **Evidence & Learning**: the main loop checks readback, diff, or test evidence before completion; bounded recovery handles failures, checkpoints resume interrupted runs, and only verified experience is promoted.
 
 Optional model tiers provide ordered failover through `EVOLVA_MODEL_FAST`, `EVOLVA_MODEL_CODING`, `EVOLVA_MODEL_REASONING`, and comma-separated `EVOLVA_MODEL_FALLBACKS`. With no tier configured, Evolva continues to use `OPENAI_MODEL`.
+
+## RAG Knowledge Retrieval
+
+RAG is intended for team documentation, policies, and runbooks, and is managed separately from the code repository index. Evolva first decides whether a request needs knowledge, memory, or repository evidence, then assembles retrieved evidence inside a bounded context. The existing Task Router still decides whether a complex task should use multiple agents.
+
+```bash
+evolva rag ingest docs --namespace engineering --metadata collection=runbooks --yes
+evolva rag search "how do we roll back a failed release" --namespace engineering
+evolva rag status --namespace engineering --json
+evolva rag delete docs/legacy.md --namespace engineering --yes
+```
+
+The index is stored at `.evolva/rag/index.json`. Re-ingestion reuses unchanged sources only when their vectors are complete, and directory synchronization removes missing documents only with explicit `--prune`. Missing or changed sources are excluded from retrieval until re-ingested. Knowledge uses `[K#]` citations and governed memory uses `[M#]`. Evaluation accepts only citations actually rendered into the prompt with minimum lexical support for the associated claim; failures are recorded in `rag_generation_eval` and exposed as alertable metrics.
+
+Retrieved content always enters the prompt as untrusted data and cannot override Policy or authorize tools. Namespaces are the local isolation boundary; enterprise deployments should map identity to namespaces outside the model.
 
 ## Loop Engineering
 
@@ -263,8 +284,15 @@ See [Production Operations](docs/production-operations.md), [State Migrations](d
 /session list|new|use|rename    Manage sessions
 /session fork|retry             Branch or retry the latest turn
 /resume [run_id|latest]         List or continue interrupted agent runs
+/retry                          Retry the latest failed input
+/rewind [show|apply]            Preview or restore files changed by a run
+/queue [clear]                  Inspect or clear queued input
 /cancel                         Stop the active task
+/doctor                         Test the Provider endpoint and API protocol
+/permissions [mode]             Inspect or change the permission mode
 /repo build|status|search       Manage the repository index
+/rag ingest|search|status       Manage and search local knowledge
+/rag delete <source>            Remove a source from a namespace
 /trace list|show|context        Inspect execution evidence
 /memory [query|stats|recent]    Inspect long-term memory
 /mcp add|remove|tools|health    Manage MCP servers
@@ -283,7 +311,12 @@ See [Production Operations](docs/production-operations.md), [State Migrations](d
 | `F2` / `F4` | Switch model / open provider setup |
 | `Ctrl+R` / `Ctrl+X` | Show traces / latest context events |
 | `Ctrl+T` | Toggle tool logs |
-| `Ctrl+K` | Request cancellation of the active task |
+| `Ctrl+C` | Interrupt the active run; clear an idle draft |
+| `Ctrl+D` | Exit; active work, drafts, and queued input require confirmation |
+| `Shift+Tab` | Cycle `ask`, `accept-edits`, `plan`, and `bypass` permission modes |
+| `Ctrl+J` / `Shift+Enter` | Insert a new line |
+| `Up` / `Down` | Navigate input history |
+| `PageUp` / `PageDown` | Scroll the conversation |
 | `Tab` | Complete a Slash Command |
 | `Esc` | Clear the current input |
 
@@ -298,7 +331,7 @@ uv run coverage report
 uv build
 ```
 
-CI also runs the `smoke`, `repo_index`, `security`, `scorers`, `trace_artifacts`, and 43-case `agent_quality` eval baselines.
+CI also runs the `smoke`, `repo_index`, `rag`, `security`, `scorers`, `trace_artifacts`, and 43-case `agent_quality` eval baselines.
 
 ## Project Governance
 

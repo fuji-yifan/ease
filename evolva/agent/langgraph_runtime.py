@@ -71,6 +71,7 @@ class EvolvaGraphState(TypedDict, total=False):
     last_native_assistant: dict[str, Any] | None
     pending_native_calls: list[dict[str, Any]]
     llm_usage: dict[str, Any]
+    stream_response: bool
 
 
 class EvolvaLangGraphRuntime:
@@ -88,6 +89,7 @@ class EvolvaLangGraphRuntime:
         execution_bounds: Any | None = None,
         cancellation_token: Any | None = None,
         resume_run_id: str | None = None,
+        stream_response: bool = False,
     ) -> EvolvaGraphState:
         initial: EvolvaGraphState
         if resume_run_id:
@@ -128,6 +130,7 @@ class EvolvaLangGraphRuntime:
                 "last_native_assistant": None,
                 "pending_native_calls": [],
                 "llm_usage": {},
+                "stream_response": bool(stream_response),
             }
         if image_sources is not None:
             initial["image_sources"] = image_sources
@@ -137,6 +140,7 @@ class EvolvaLangGraphRuntime:
             initial["execution_bounds"] = execution_bounds
         if cancellation_token is not None:
             initial["cancellation_token"] = cancellation_token
+        initial["stream_response"] = bool(stream_response)
         self._checkpoint(initial)
         try:
             result = self.graph.invoke(initial)
@@ -241,7 +245,33 @@ class EvolvaLangGraphRuntime:
         for index, candidate in enumerate(model_route.candidates):
             selected_model = candidate
             try:
-                response = self.agent.llm.chat(messages, **self._supported_chat_kwargs({**chat_kwargs, "model": candidate}))
+                stream_method = getattr(self.agent.llm, "chat_stream", None)
+                if state.get("stream_response") and callable(stream_method):
+                    self.agent.tracer.event("llm_stream_start", {"step": step, "model": candidate})
+                    pending_delta = ""
+                    last_delta_at = 0.0
+
+                    def emit_delta(chunk: str, *, force: bool = False) -> None:
+                        nonlocal pending_delta, last_delta_at
+                        pending_delta += chunk
+                        now = time.monotonic()
+                        if force or last_delta_at == 0.0 or len(pending_delta) >= 32 or "\n" in pending_delta or now - last_delta_at >= 0.05:
+                            if pending_delta:
+                                self.agent.tracer.event("llm_delta", {"step": step, "delta": pending_delta})
+                                pending_delta = ""
+                                last_delta_at = now
+
+                    stream_kwargs = {
+                        **chat_kwargs,
+                        "model": candidate,
+                        "on_chunk": emit_delta,
+                    }
+                    try:
+                        response = stream_method(messages, **self._supported_chat_kwargs(stream_kwargs, method=stream_method))
+                    finally:
+                        emit_delta("", force=True)
+                else:
+                    response = self.agent.llm.chat(messages, **self._supported_chat_kwargs({**chat_kwargs, "model": candidate}))
                 break
             except RuntimeError as exc:
                 if "cancelled" in str(exc).lower():
@@ -707,11 +737,11 @@ class EvolvaLangGraphRuntime:
             {"run_id": run_id, "status": status, "step": merged.get("step", 0), "tool_calls": len(merged.get("tool_records", []))},
         )
 
-    def _supported_chat_kwargs(self, kwargs: dict[str, Any]) -> dict[str, Any]:
+    def _supported_chat_kwargs(self, kwargs: dict[str, Any], *, method: Any | None = None) -> dict[str, Any]:
         """Keep lightweight provider/test adapters compatible without hiding internal TypeErrors."""
 
         try:
-            signature = inspect.signature(self.agent.llm.chat)
+            signature = inspect.signature(method or self.agent.llm.chat)
         except (TypeError, ValueError):
             return kwargs
         if any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in signature.parameters.values()):

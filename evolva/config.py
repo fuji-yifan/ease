@@ -16,6 +16,7 @@ LLM_CONFIG_KEYS = {
     "api_key",
     "model",
     "base_url",
+    "api_mode",
     "temperature",
     "request_timeout",
     "llm_retry_backoff",
@@ -203,10 +204,12 @@ class AgentConfig:
     loops_dir: Path = field(default_factory=lambda: default_runtime_path("loops"))
     loop_runs_dir: Path = field(default_factory=lambda: default_runtime_path("loop_runs"))
     checkpoints_dir: Path = field(default_factory=lambda: default_runtime_path("checkpoints"))
+    file_checkpoints_dir: Path = field(default_factory=lambda: default_runtime_path("file_checkpoints"))
     runtime_config_file: Path = field(default_factory=lambda: default_runtime_path("runtime", "config.json"))
     mcp_config_file: Path = field(default_factory=lambda: default_runtime_path("mcp", "servers.json"))
     mcp_tools_cache_file: Path = field(default_factory=lambda: default_runtime_path("mcp", "tools-cache.json"))
     repo_index_file: Path = field(default_factory=lambda: default_runtime_path("repo_index", "index.json"))
+    rag_index_file: Path = field(default_factory=lambda: default_runtime_path("rag", "index.json"))
     sandbox_allow_shell: bool = os.getenv("EVOLVA_SANDBOX_ALLOW_SHELL", "1") != "0"
     sandbox_backend: str = os.getenv("EVOLVA_SANDBOX_BACKEND", "local")
     sandbox_container_image: str = os.getenv("EVOLVA_SANDBOX_CONTAINER_IMAGE", "python:3.12-slim")
@@ -234,6 +237,7 @@ class AgentConfig:
     model_routing_enabled: bool = field(default_factory=lambda: _runtime_bool("EVOLVA_MODEL_ROUTING", True))
     api_key: str | None = field(default_factory=lambda: _runtime_value("api_key", "OPENAI_API_KEY", None))
     base_url: str = field(default_factory=lambda: _runtime_value("base_url", "OPENAI_BASE_URL", "https://api.openai.com/v1") or "https://api.openai.com/v1")
+    llm_api_mode: str = field(default_factory=lambda: (_runtime_value("api_mode", "EVOLVA_LLM_API_MODE", "auto") or "auto").strip().lower())
     temperature: float = field(default_factory=lambda: _runtime_float("temperature", "OPENAI_TEMPERATURE", 0.2))
     request_timeout: int = field(default_factory=lambda: _runtime_int_value("request_timeout", "OPENAI_REQUEST_TIMEOUT", 180))
     llm_max_retries: int = field(default_factory=lambda: _runtime_int("EVOLVA_LLM_MAX_RETRIES", 2))
@@ -247,6 +251,20 @@ class AgentConfig:
     memory_context_min_confidence: float = field(default_factory=lambda: _runtime_float("memory_context_min_confidence", "EVOLVA_MEMORY_CONTEXT_MIN_CONFIDENCE", 0.5))
     memory_namespace: str = field(default_factory=lambda: os.getenv("EVOLVA_MEMORY_NAMESPACE", "default").strip() or "default")
     memory_require_verification: bool = field(default_factory=lambda: _runtime_bool("EVOLVA_MEMORY_REQUIRE_VERIFICATION", False))
+    rag_enabled: bool = field(default_factory=lambda: _runtime_bool("EVOLVA_RAG_ENABLED", True))
+    rag_namespace: str = field(default_factory=lambda: os.getenv("EVOLVA_RAG_NAMESPACE", "default").strip() or "default")
+    rag_allowed_namespaces: tuple[str, ...] = field(default_factory=lambda: _runtime_csv("EVOLVA_RAG_ALLOWED_NAMESPACES"))
+    rag_embedding_provider: str = field(default_factory=lambda: os.getenv("EVOLVA_RAG_EMBEDDING_PROVIDER", "").strip())
+    rag_max_source_bytes: int = field(default_factory=lambda: _runtime_int("EVOLVA_RAG_MAX_SOURCE_BYTES", 2_000_000))
+    rag_chunk_chars: int = field(default_factory=lambda: _runtime_int("EVOLVA_RAG_CHUNK_CHARS", 1_200))
+    rag_chunk_overlap: int = field(default_factory=lambda: _runtime_int("EVOLVA_RAG_CHUNK_OVERLAP", 160))
+    rag_max_chunks_per_source: int = field(default_factory=lambda: _runtime_int("EVOLVA_RAG_MAX_CHUNKS_PER_SOURCE", 2_000))
+    rag_max_total_chunks: int = field(default_factory=lambda: _runtime_int("EVOLVA_RAG_MAX_TOTAL_CHUNKS", 50_000))
+    rag_top_k: int = field(default_factory=lambda: _runtime_int("EVOLVA_RAG_TOP_K", 6))
+    rag_min_score: float = field(default_factory=lambda: _runtime_float("rag_min_score", "EVOLVA_RAG_MIN_SCORE", 0.01))
+    rag_min_semantic_score: float = field(default_factory=lambda: _runtime_float("rag_min_semantic_score", "EVOLVA_RAG_MIN_SEMANTIC_SCORE", 0.35))
+    rag_embedding_batch_size: int = field(default_factory=lambda: _runtime_int("EVOLVA_RAG_EMBEDDING_BATCH_SIZE", 32))
+    rag_context_max_chars: int = field(default_factory=lambda: _runtime_int("EVOLVA_RAG_CONTEXT_MAX_CHARS", 4_000))
     multi_agent_max_roles: int = field(default_factory=lambda: _runtime_int("EVOLVA_MULTI_AGENT_MAX_ROLES", 4))
     multi_agent_tool_steps: int = field(default_factory=lambda: _runtime_int("EVOLVA_MULTI_AGENT_TOOL_STEPS", 2))
     multi_agent_auto_route: bool = field(default_factory=lambda: _runtime_bool("EVOLVA_MULTI_AGENT_AUTO_ROUTE", False))
@@ -286,10 +304,12 @@ class AgentConfig:
         self._relocate_default_path("loops_dir", "loops")
         self._relocate_default_path("loop_runs_dir", "loop_runs")
         self._relocate_default_path("checkpoints_dir", "checkpoints")
+        self._relocate_default_path("file_checkpoints_dir", "file_checkpoints")
         self._relocate_default_path("runtime_config_file", "runtime", "config.json")
         self._relocate_default_path("mcp_config_file", "mcp", "servers.json")
         self._relocate_default_path("mcp_tools_cache_file", "mcp", "tools-cache.json")
         self._relocate_default_path("repo_index_file", "repo_index", "index.json")
+        self._relocate_default_path("rag_index_file", "rag", "index.json")
 
     def _relocate_default_path(self, attr: str, *parts: str) -> None:
         current = getattr(self, attr)
@@ -314,7 +334,9 @@ class AgentConfig:
         self.loops_dir.mkdir(parents=True, exist_ok=True)
         self.loop_runs_dir.mkdir(parents=True, exist_ok=True)
         self.checkpoints_dir.mkdir(parents=True, exist_ok=True)
+        self.file_checkpoints_dir.mkdir(parents=True, exist_ok=True)
         self.runtime_config_file.parent.mkdir(parents=True, exist_ok=True)
         self.mcp_config_file.parent.mkdir(parents=True, exist_ok=True)
         self.mcp_tools_cache_file.parent.mkdir(parents=True, exist_ok=True)
         self.repo_index_file.parent.mkdir(parents=True, exist_ok=True)
+        self.rag_index_file.parent.mkdir(parents=True, exist_ok=True)

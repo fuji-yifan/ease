@@ -164,6 +164,10 @@ class ScorerRegistry:
             ("forbidden_selected_tools", "selected_tools"),
             ("max_tool_calls", "tool_budget"),
             ("max_prompt_chars", "prompt_budget"),
+            ("expected_rag_intent", "rag_intent"),
+            ("expected_rag_sources", "rag_provenance"),
+            ("expected_rag_min_hits", "rag_provenance"),
+            ("expected_rag_grounded", "rag_grounding"),
         ]
         for key, scorer in implicit:
             if key in task and scorer not in selected:
@@ -195,6 +199,9 @@ def build_default_registry() -> ScorerRegistry:
     registry.register("selected_tools", selected_tools_scorer)
     registry.register("tool_budget", tool_budget_scorer)
     registry.register("prompt_budget", prompt_budget_scorer)
+    registry.register("rag_intent", rag_intent_scorer)
+    registry.register("rag_provenance", rag_provenance_scorer)
+    registry.register("rag_grounding", rag_grounding_scorer)
     return registry
 
 
@@ -218,6 +225,37 @@ def prompt_budget_scorer(task: dict[str, Any], context: ScorerContext) -> Iterab
     limit = int(task.get("max_prompt_chars", 0))
     actual = int(context.metrics.get("prompt_chars", 0))
     yield ScoreCheck("prompt_char_budget", actual <= limit, "efficiency", expected=limit, actual=actual)
+
+
+def rag_intent_scorer(task: dict[str, Any], context: ScorerContext) -> Iterable[ScoreCheck]:
+    expected = str(task.get("expected_rag_intent", ""))
+    actual = str(context.metrics.get("rag_intent", ""))
+    yield ScoreCheck("rag_intent", actual == expected, "retrieval", expected=expected, actual=actual)
+
+
+def rag_provenance_scorer(task: dict[str, Any], context: ScorerContext) -> Iterable[ScoreCheck]:
+    actual_sources = {str(value) for value in context.metrics.get("rag_sources", [])}
+    actual_chunks = [str(value) for value in context.metrics.get("rag_chunks", [])]
+    for expected in task.get("expected_rag_sources", []):
+        source = str(expected)
+        yield ScoreCheck(
+            f"rag_source:{source}",
+            source in actual_sources,
+            "retrieval",
+            expected=source,
+            actual=sorted(actual_sources),
+            evidence="retrieval returned expected source" if source in actual_sources else "expected source was not retrieved",
+        )
+    if "expected_rag_min_hits" in task:
+        expected_hits = int(task.get("expected_rag_min_hits", 0))
+        actual_hits = int(context.metrics.get("rag_hit_count", len(actual_chunks)))
+        yield ScoreCheck("rag_min_hits", actual_hits >= expected_hits, "retrieval", expected=expected_hits, actual=actual_hits)
+
+
+def rag_grounding_scorer(task: dict[str, Any], context: ScorerContext) -> Iterable[ScoreCheck]:
+    expected = bool(task.get("expected_rag_grounded"))
+    actual = bool(context.metrics.get("rag_grounded", False))
+    yield ScoreCheck("rag_grounded", actual is expected, "grounding", expected=expected, actual=actual)
 
 
 def contains_scorer(task: dict[str, Any], context: ScorerContext) -> Iterable[ScoreCheck]:

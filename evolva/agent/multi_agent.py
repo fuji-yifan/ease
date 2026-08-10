@@ -99,25 +99,25 @@ DEFAULT_ROLES: dict[str, AgentRole] = {
         "planner",
         "Breaks work into actionable plans",
         "You are Evolva Planner. Produce concise steps, dependencies, and risks.",
-        ("recall", "context_view", "todo_list", "repo_index_status"),
+        ("recall", "context_view", "todo_list", "rag_search", "rag_status", "repo_index_status"),
     ),
     "researcher": AgentRole(
         "researcher",
         "Finds and summarizes information",
         "You are Evolva Researcher. Identify facts needed, sources to inspect, and uncertainties.",
-        ("recall", "context_view", "repo_index_search", "repo_index_status", "list_files", "read_file", "web_search"),
+        ("recall", "context_view", "rag_search", "rag_status", "repo_index_search", "repo_index_status", "list_files", "read_file", "web_search"),
     ),
     "coder": AgentRole(
         "coder",
         "Implements code changes",
         "You are Evolva Coder. Propose concrete code edits and verification commands.",
-        ("recall", "context_view", "repo_index_search", "repo_index_status", "list_files", "read_file", "sandbox_info"),
+        ("recall", "context_view", "rag_search", "rag_status", "repo_index_search", "repo_index_status", "list_files", "read_file", "sandbox_info"),
     ),
     "reviewer": AgentRole(
         "reviewer",
         "Reviews results for bugs and gaps",
         "You are Evolva Reviewer. Find missing requirements, risks, and test gaps.",
-        ("recall", "context_view", "repo_index_search", "repo_index_status", "list_files", "read_file", "sandbox_info"),
+        ("recall", "context_view", "rag_search", "rag_status", "repo_index_search", "repo_index_status", "list_files", "read_file", "sandbox_info"),
     ),
 }
 

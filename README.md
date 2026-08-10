@@ -63,11 +63,16 @@ evolva
 ```text
 /config wizard             配置 model、base_url、api_key 和 temperature
 /repo build                建立当前仓库索引
+/rag ingest docs           增量导入本地知识文档
+/rag status                检查知识源、分块和检索后端
 分析这个项目的风险         直接开始任务
 /trace list                查看任务执行记录
 /session list              查看持久化会话
 /resume                    查看并续跑中断的 Agent 任务
-/cancel                    停止当前任务，也可按 Ctrl+K
+/doctor                    检查 Provider 地址、协议和鉴权配置
+/permissions               查看或切换当前权限模式
+/cancel                    停止当前任务，也可按 Ctrl+C
+/rewind                    预览最近一次任务的文件检查点
 ```
 
 运行态统一保存在 `.evolva/`，不会混入源码目录。可通过 `EVOLVA_RUNTIME_HOME` 把它放到独立磁盘或受控目录。
@@ -79,6 +84,7 @@ evolva
 | 场景 | Evolva 提供什么 | 入口 |
 | --- | --- | --- |
 | 理解仓库 | 文件、符号、引用和可插拔语义检索 | `/repo` |
+| 检索知识 | 意图识别、混合召回、Memory 融合和可追溯引用 | `/rag` |
 | 执行任务 | 动态选择相关工具，支持原生 tool calling、局部补丁、diff 与测试 | 对话 / `/run` |
 | 处理复杂流程 | 可恢复 Workflow 与带质量门的 Loop | `/workflow` / `/loop` |
 | 组织协作 | Task Router、依赖 DAG、受限子 Agent、冲突检测和综合裁决 | `/agents` |
@@ -93,11 +99,26 @@ evolva
 
 架构分成三条主线：
 
-1. **Reasoning & State**：TUI、Core、Session、Context 和 Repo Index 按相关性与预算组织任务上下文。
+1. **Reasoning & State**：TUI、Core、Session、Context、RAG 和 Repo Index 按意图、相关性与预算组织任务上下文。
 2. **Guarded Execution**：工具调用经过 Policy、审批与 Sandbox；生产命令执行要求强隔离。
 3. **Evidence & Learning**：主循环在结束前检查 diff、回读或测试证据；失败会受限恢复，中断可从 checkpoint 续跑，经验通过 verifier 后才会晋级。
 
 模型可按任务分层并在故障时有序降级：`EVOLVA_MODEL_FAST`、`EVOLVA_MODEL_CODING`、`EVOLVA_MODEL_REASONING` 和逗号分隔的 `EVOLVA_MODEL_FALLBACKS`。未设置时继续使用 `OPENAI_MODEL`，不改变现有配置。
+
+## RAG 知识检索
+
+RAG 面向团队文档、规范和运行手册，和代码仓库索引分开管理。文档导入后，Evolva 会先判断请求需要知识、记忆还是仓库证据，再把召回结果放进受限上下文；复杂任务仍由现有 Task Router 决定是否交给多 Agent。
+
+```bash
+evolva rag ingest docs --namespace engineering --metadata collection=runbooks --yes
+evolva rag search "发布失败如何回滚" --namespace engineering
+evolva rag status --namespace engineering --json
+evolva rag delete docs/legacy.md --namespace engineering --yes
+```
+
+索引默认保存在 `.evolva/rag/index.json`。重复导入会复用未变化且向量完整的 source；目录同步只有显式加 `--prune` 才删除缺失文档。已删除或变化但未重新导入的 source 不参与检索。召回结果带 `[K#]` 引用，Memory 带 `[M#]` 引用。评测只认可真正进入 prompt、且与回答声明存在最小词法支撑的引用；失败会记录到 `rag_generation_eval` 和告警指标。
+
+检索内容始终按“不可信数据”进入 prompt，不能借文档内容绕过 Policy 或触发工具。namespace 是本地隔离边界；需要企业 IAM 时，应在外部身份层映射 namespace，而不是把权限判断交给模型。
 
 ## Loop Engineering
 
@@ -263,8 +284,15 @@ evolva migrate state --apply
 /session list|new|use|rename    管理会话
 /session fork|retry             分支或重跑最近一轮
 /resume [run_id|latest]         查看或续跑中断的 Agent 任务
+/retry                          重试最近一次失败的输入
+/rewind [show|apply]            预览或恢复任务修改的文件
+/queue [clear]                  查看或清空等待中的输入
 /cancel                         停止当前任务
+/doctor                         检查 Provider 地址和 API 协议
+/permissions [mode]             查看或切换权限模式
 /repo build|status|search       管理仓库索引
+/rag ingest|search|status       管理与检索本地知识
+/rag delete <source>            删除指定 namespace 的知识源
 /trace list|show|context        查看执行证据
 /memory [query|stats|recent]    查看长期记忆
 /mcp add|remove|tools|health    管理 MCP server
@@ -283,7 +311,12 @@ evolva migrate state --apply
 | `F2` / `F4` | 切换模型 / 打开配置向导 |
 | `Ctrl+R` / `Ctrl+X` | 查看 Trace / 最新上下文事件 |
 | `Ctrl+T` | 显示或隐藏工具日志 |
-| `Ctrl+K` | 请求停止当前任务 |
+| `Ctrl+C` | 中断当前任务；空闲时清空输入草稿 |
+| `Ctrl+D` | 退出；有任务、草稿或排队输入时需二次确认 |
+| `Shift+Tab` | 切换 `ask`、`accept-edits`、`plan`、`bypass` 权限模式 |
+| `Ctrl+J` / `Shift+Enter` | 输入换行 |
+| `Up` / `Down` | 浏览输入历史 |
+| `PageUp` / `PageDown` | 滚动会话内容 |
 | `Tab` | 补全 Slash Command |
 | `Esc` | 清空当前输入 |
 
@@ -298,7 +331,7 @@ uv run coverage report
 uv build
 ```
 
-CI 还会运行 `smoke`、`repo_index`、`security`、`scorers`、`trace_artifacts` 和 43 项 `agent_quality` Eval baseline。
+CI 还会运行 `smoke`、`repo_index`、`rag`、`security`、`scorers`、`trace_artifacts` 和 43 项 `agent_quality` Eval baseline。
 
 ## 项目治理
 

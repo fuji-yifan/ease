@@ -35,6 +35,8 @@ jobs:
         run: python -m evolva.cli eval evals/tasks/smoke.jsonl --yes --baseline evals/baselines/smoke.json --min-score 1.0 --no-regression
       - name: Eval gate - repo index
         run: python -m evolva.cli eval evals/tasks/repo_index.jsonl --yes --baseline evals/baselines/repo_index.json --min-score 1.0 --no-regression
+      - name: Eval gate - RAG
+        run: python -m evolva.cli eval evals/tasks/rag.jsonl --yes --baseline evals/baselines/rag.json --min-score 1.0 --no-regression
       - name: Eval gate - security
         run: python -m evolva.cli eval evals/tasks/security.jsonl --yes --baseline evals/baselines/security.json --min-score 1.0 --no-regression
       - name: Eval gate - scorers

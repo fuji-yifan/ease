@@ -15,6 +15,7 @@ from evolva.agent.mcp_presets import get_mcp_preset, list_mcp_presets
 from evolva.agent.multi_agent import MultiAgentCoordinator
 from evolva.agent.policy import PolicyEngine
 from evolva.agent.repo_index import RepoIndex
+from evolva.agent.rag import RAGIndex
 from evolva.agent.sandbox import Sandbox
 from evolva.agent.skills import SkillStore
 from evolva.agent.todo import TodoStore
@@ -36,6 +37,7 @@ def build_registry(
     mcp: MCPManager | None = None,
     repo_index_file: Path | None = None,
     dream_runner: Callable[..., tuple[str, dict]] | None = None,
+    rag_index: RAGIndex | None = None,
 ) -> ToolRegistry:
     reg = ToolRegistry()
 
@@ -474,6 +476,63 @@ def build_registry(
             lines.append(f"- skipped.{key}: {value}")
         return ToolResult(True, "\n".join(lines), status)
 
+    def rag_ingest(path: str, namespace: str = "", metadata: dict[str, Any] | None = None, recursive: bool = True, prune: bool = False) -> ToolResult:
+        if rag_index is None:
+            return ToolResult(False, "RAG index is not configured")
+        effective_namespace = namespace or rag_index.default_namespace
+        if not rag_index.namespace_allowed(effective_namespace):
+            return ToolResult(False, f"RAG namespace is not allowed for this Agent: {effective_namespace}")
+        try:
+            report = rag_index.ingest(path, namespace=effective_namespace, metadata=metadata, recursive=bool(recursive), prune=bool(prune))
+        except Exception as exc:
+            return ToolResult(False, f"RAG ingest failed: {exc}")
+        output = (
+            f"RAG ingest namespace={report.namespace}: sources={report.indexed_sources} chunks={report.indexed_chunks} "
+            f"reused={report.reused_sources} removed={report.removed_sources} skipped={len(report.skipped)} errors={len(report.errors)}"
+        )
+        context.add("artifact", output, meta=report.to_dict())
+        return ToolResult(report.ok, output, report.to_dict())
+
+    def rag_search(query: str, namespace: str = "", limit: int = 6, filters: dict[str, Any] | None = None) -> ToolResult:
+        if rag_index is None:
+            return ToolResult(False, "RAG index is not configured")
+        effective_namespace = namespace or rag_index.default_namespace
+        if not rag_index.namespace_allowed(effective_namespace):
+            return ToolResult(False, f"RAG namespace is not allowed for this Agent: {effective_namespace}")
+        try:
+            hits = rag_index.search(query, namespace=effective_namespace, limit=int(limit), filters=filters)
+        except Exception as exc:
+            return ToolResult(False, f"RAG search failed: {exc}")
+        output = "\n\n".join(f"{hit.citation} score={hit.score:.3f}\n{hit.chunk.text}" for hit in hits) or "No RAG matches"
+        data = {"query": query, "namespace": effective_namespace, "hits": [hit.to_dict(include_text=False) for hit in hits]}
+        context.add("artifact", f"RAG search `{query}` returned {len(hits)} chunks", meta=data)
+        return ToolResult(True, output, data)
+
+    def rag_status(namespace: str = "") -> ToolResult:
+        if rag_index is None:
+            return ToolResult(False, "RAG index is not configured")
+        effective_namespace = namespace or rag_index.default_namespace
+        if not rag_index.namespace_allowed(effective_namespace):
+            return ToolResult(False, f"RAG namespace is not allowed for this Agent: {effective_namespace}")
+        try:
+            status = rag_index.status(namespace=effective_namespace)
+        except Exception as exc:
+            return ToolResult(False, f"RAG status failed: {exc}")
+        return ToolResult(True, json.dumps(status, ensure_ascii=False, indent=2), status)
+
+    def rag_delete(source: str, namespace: str = "") -> ToolResult:
+        if rag_index is None:
+            return ToolResult(False, "RAG index is not configured")
+        effective_namespace = namespace or rag_index.default_namespace
+        if not rag_index.namespace_allowed(effective_namespace):
+            return ToolResult(False, f"RAG namespace is not allowed for this Agent: {effective_namespace}")
+        try:
+            report = rag_index.delete(source, namespace=effective_namespace)
+        except Exception as exc:
+            return ToolResult(False, f"RAG delete failed: {exc}")
+        output = f"RAG delete namespace={report.namespace}: sources={report.sources} chunks={report.chunks}"
+        return ToolResult(True, output, report.to_dict())
+
     def mcp_servers() -> ToolResult:
         if mcp is None:
             return ToolResult(False, "MCP manager is not configured")
@@ -678,6 +737,10 @@ def build_registry(
     reg.register(Tool("repo_index_build", "Build a local semantic repository index with symbol chunks", {"max_files": "int"}, repo_index_build, capabilities=caps("repo_index_build")))
     reg.register(Tool("repo_index_search", "Search repository symbols, references, paths, and code chunks", {"query": "str", "limit": "int"}, repo_index_search, capabilities=caps("repo_index_search")))
     reg.register(Tool("repo_index_status", "Show repository index freshness, manifest, and skipped-file diagnostics", {"max_files": "int"}, repo_index_status, capabilities=caps("repo_index_status")))
+    reg.register(Tool("rag_ingest", "Incrementally ingest or synchronize local knowledge sources", {"path": "str", "namespace": "str", "metadata": "dict", "recursive": "bool", "prune": "bool"}, rag_ingest, needs_confirmation=True, capabilities=caps("rag_ingest")))
+    reg.register(Tool("rag_search", "Search governed local knowledge with hybrid retrieval and citations", {"query": "str", "namespace": "str", "limit": "int", "filters": "dict"}, rag_search, capabilities=caps("rag_search")))
+    reg.register(Tool("rag_status", "Inspect local RAG source, chunk, namespace, and embedding status", {"namespace": "str"}, rag_status, capabilities=caps("rag_status")))
+    reg.register(Tool("rag_delete", "Remove one RAG source from a namespace", {"source": "str", "namespace": "str"}, rag_delete, needs_confirmation=True, capabilities=caps("rag_delete")))
     reg.register(Tool("mcp_servers", "List configured MCP servers", {}, mcp_servers, capabilities=caps("mcp_servers")))
     reg.register(Tool("mcp_presets", "List built-in browser/search/fetch MCP presets", {}, mcp_presets, capabilities=caps("mcp_presets")))
     reg.register(Tool("mcp_add_preset", "Persist a built-in browser/search/fetch MCP preset", {"preset": "str", "name": "str", "env": "dict"}, mcp_add_preset, needs_confirmation=True, capabilities=caps("mcp_add_preset")))
