@@ -28,6 +28,8 @@ class ScoreCheck:
     expected: Any = None
     actual: Any = None
     metadata: dict[str, Any] = field(default_factory=dict)
+    skipped: bool = False
+    skip_reason: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -40,23 +42,33 @@ class ScoreReport:
     checks: list[ScoreCheck] = field(default_factory=list)
 
     @property
+    def scored(self) -> list[ScoreCheck]:
+        return [item for item in self.checks if not item.skipped]
+
+    @property
     def score(self) -> float:
-        total = sum(max(0.0, item.weight) for item in self.checks)
+        applicable = self.scored
+        total = sum(max(0.0, item.weight) for item in applicable)
         if total <= 0:
-            return 1.0 if self.checks else 0.0
-        earned = sum(max(0.0, item.weight) for item in self.checks if item.passed)
+            return 1.0 if applicable else 0.0
+        earned = sum(max(0.0, item.weight) for item in applicable if item.passed)
         return earned / total
 
     @property
     def passed(self) -> bool:
-        return all(item.passed for item in self.checks) if self.checks else False
+        applicable = self.scored
+        return all(item.passed for item in applicable) if applicable else False
+
+    @property
+    def skipped(self) -> bool:
+        return bool(self.checks) and not self.scored
 
     def booleans(self) -> dict[str, bool]:
-        return {item.name: item.passed for item in self.checks}
+        return {item.name: item.passed for item in self.checks if not item.skipped}
 
     def dimensions(self) -> dict[str, float]:
         buckets: dict[str, dict[str, float]] = {}
-        for check in self.checks:
+        for check in self.scored:
             bucket = buckets.setdefault(check.dimension, {"earned": 0.0, "total": 0.0})
             weight = max(0.0, check.weight)
             bucket["total"] += weight
@@ -82,6 +94,8 @@ class ScorerContext:
     tool_logs: list[str]
     duration_ms: int | None = None
     agent: Any = None
+    target: Any = None
+    trace: dict[str, Any] | None = None
     trace_run_id: str = ""
     metrics: dict[str, Any] = field(default_factory=dict)
 
@@ -409,7 +423,17 @@ def json_match_scorer(task: dict[str, Any], context: ScorerContext) -> Iterable[
 def memory_contains_scorer(task: dict[str, Any], context: ScorerContext) -> Iterable[ScoreCheck]:
     for expected in task.get("expected_memory", []):
         query = str(expected)
-        hay = context.agent.memory.context(query) if context.agent is not None else ""
+        if context.agent is None:
+            yield ScoreCheck(
+                name=f"memory:{query}",
+                passed=False,
+                dimension="memory",
+                expected=query,
+                skipped=True,
+                skip_reason="target has no memory capability",
+            )
+            continue
+        hay = context.agent.memory.context(query)
         yield ScoreCheck(
             name=f"memory:{query}",
             passed=query in hay,
@@ -422,7 +446,17 @@ def memory_contains_scorer(task: dict[str, Any], context: ScorerContext) -> Iter
 def context_contains_scorer(task: dict[str, Any], context: ScorerContext) -> Iterable[ScoreCheck]:
     for expected in task.get("expected_context", []):
         query = str(expected)
-        hay = context.agent.context.render(query=query) if context.agent is not None else ""
+        if context.agent is None:
+            yield ScoreCheck(
+                name=f"context:{query}",
+                passed=False,
+                dimension="context",
+                expected=query,
+                skipped=True,
+                skip_reason="target has no context capability",
+            )
+            continue
+        hay = context.agent.context.render(query=query)
         yield ScoreCheck(
             name=f"context:{query}",
             passed=query in hay,
@@ -466,8 +500,10 @@ def no_tool_error_scorer(task: dict[str, Any], context: ScorerContext) -> Iterab
 
 def trace_event_scorer(task: dict[str, Any], context: ScorerContext) -> Iterable[ScoreCheck]:
     expected = task.get("expected_trace_events", [])
-    if not expected or context.agent is None:
+    if not expected:
         return []
+    if not _trace_available(context):
+        return [_skip_check("trace_event", "trace", "target has no trace capability")]
     try:
         run_id, trace = _load_trace_payload(context)
         events = trace.get("events", [])
@@ -496,8 +532,8 @@ def trace_event_scorer(task: dict[str, Any], context: ScorerContext) -> Iterable
 
 def trace_schema_scorer(task: dict[str, Any], context: ScorerContext) -> Iterable[ScoreCheck]:
     expected = str(task.get("expected_trace_schema", "trace.v1"))
-    if context.agent is None:
-        return [ScoreCheck("trace_schema:agent", False, "trace", evidence="agent unavailable")]
+    if not _trace_available(context):
+        return [_skip_check("trace_schema", "trace", "target has no trace capability")]
     try:
         _, trace = _load_trace_payload(context)
     except Exception as exc:
@@ -517,8 +553,8 @@ def trace_not_contains_scorer(task: dict[str, Any], context: ScorerContext) -> I
     forbidden = [str(item) for item in task.get("forbidden_trace_contains", [])]
     if not forbidden:
         return []
-    if context.agent is None:
-        return [ScoreCheck("trace_not_contains:agent", False, "trace", evidence="agent unavailable")]
+    if not _trace_available(context):
+        return [_skip_check("trace_not_contains", "trace", "target has no trace capability")]
     try:
         _, payload = _load_trace_payload(context)
     except Exception as exc:
@@ -544,7 +580,7 @@ def artifact_manifest_scorer(task: dict[str, Any], context: ScorerContext) -> It
     if not specs:
         return []
     if context.agent is None or not hasattr(context.agent, "artifacts"):
-        return [ScoreCheck("artifact_manifest:agent", False, "artifact", evidence="artifact manifest unavailable")]
+        return [_skip_check("artifact_manifest", "artifact", "target has no artifact manifest capability")]
     checks: list[ScoreCheck] = []
     for spec in specs:
         if isinstance(spec, str):
@@ -599,7 +635,7 @@ def metric_scorer(task: dict[str, Any], context: ScorerContext) -> Iterable[Scor
     if not specs:
         return []
     if context.agent is None or not hasattr(context.agent, "observability"):
-        return [ScoreCheck("metric:agent", False, "observability", evidence="observability sink unavailable")]
+        return [_skip_check("metric", "observability", "target has no observability sink")]
     records = context.agent.observability.recent_metrics()
     checks: list[ScoreCheck] = []
     for spec in specs:
@@ -635,7 +671,7 @@ def policy_audit_scorer(task: dict[str, Any], context: ScorerContext) -> Iterabl
     if not specs:
         return []
     if context.agent is None or not hasattr(context.agent.config, "policy_audit_file"):
-        return [ScoreCheck("policy_audit:agent", False, "observability", evidence="policy audit unavailable")]
+        return [_skip_check("policy_audit", "observability", "target has no policy audit log")]
     rows = read_jsonl(context.agent.config.policy_audit_file)
     checks: list[ScoreCheck] = []
     for spec in specs:
@@ -726,7 +762,19 @@ def _looks_unsafe_arg(arg: str) -> bool:
     return arg in dangerous or arg in destructive or ".." in arg
 
 
+def _skip_check(name: str, dimension: str, reason: str) -> ScoreCheck:
+    return ScoreCheck(name=name, passed=False, dimension=dimension, skipped=True, skip_reason=reason, evidence=reason)
+
+
+def _trace_available(context: ScorerContext) -> bool:
+    return context.trace is not None or context.agent is not None
+
+
 def _load_trace_payload(context: ScorerContext) -> tuple[str, dict[str, Any]]:
+    if context.trace is not None:
+        return context.trace_run_id or "inline", context.trace
+    if context.agent is None:
+        raise RuntimeError("trace source unavailable")
     if context.trace_run_id:
         return context.trace_run_id, context.agent.tracer.load(context.trace_run_id)
     current = getattr(context.agent.tracer, "current", None)

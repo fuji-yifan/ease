@@ -9,6 +9,8 @@ from typing import Any, cast
 from evolva.agent.context import ContextKind
 from evolva.agent.core import EvolvaAgent
 from evolva.config import AgentConfig
+from evolva.connectors.base import RunRequest, TargetAdapter, Trajectory
+from evolva.connectors.evolva_native import EvolvaTargetAdapter
 from evolva.eval.scorers import ScoreReport, ScorerContext, ScorerRegistry, build_default_registry
 
 
@@ -26,6 +28,8 @@ class EvalResult:
     usage: dict[str, Any] = field(default_factory=dict)
     estimated_cost_usd: float = 0.0
     metrics: dict[str, Any] = field(default_factory=dict)
+    skipped: bool = False
+    skip_reason: str = ""
 
 
 @dataclass
@@ -49,10 +53,17 @@ class EvalHarness:
         assume_yes: bool = True,
         scorer_registry: ScorerRegistry | None = None,
         require_llm: bool = False,
+        target: TargetAdapter | None = None,
     ):
         self.config = config or AgentConfig()
-        self.agent = EvolvaAgent(self.config, assume_yes=assume_yes)
-        if require_llm and not self.agent.llm.available:
+        if target is None:
+            agent = EvolvaAgent(self.config, assume_yes=assume_yes)
+            self.agent = agent
+            self.target: TargetAdapter = EvolvaTargetAdapter(self.config, agent=agent)
+        else:
+            self.target = target
+            self.agent = getattr(target, "agent", None)
+        if require_llm and self.agent is not None and not self.agent.llm.available:
             raise RuntimeError("Live eval requires a configured LLM provider")
         self.scorers = scorer_registry or build_default_registry()
         self.results_dir = self.config.eval_results_dir
@@ -72,11 +83,35 @@ class EvalHarness:
 
     def run_task(self, task: dict[str, Any]) -> EvalResult:
         started = time.time()
-        self.agent.last_llm_usage = {}
+        if self.agent is None and any(key in task for key in ("setup_rag", "setup_memory", "setup_context")):
+            return self._skipped_result(task, started, "target does not support setup injection")
+        if self.agent is not None:
+            self.agent.last_llm_usage = {}
         self._prepare_task(task)
         trace_run_id = ""
+        trace: dict[str, Any] | None = None
+        usage: dict[str, Any] = {}
+        model = self.config.model if self.agent is not None and self.agent.llm.available else "rule-mode"
         metrics: dict[str, Any] = {"selected_tools": [], "prompt_chars": 0, "tool_call_count": 0}
-        if "tool" in task:
+        if self.agent is None:
+            if "tool" in task or "probe" in task:
+                return self._skipped_result(task, started, "target does not support tool/probe execution")
+            tool_logs, last = self._run_target_turns(task)
+            answer = last.answer if last is not None else ""
+            trace_run_id = last.trace_run_id if last is not None else ""
+            trace = last.trace if last is not None else None
+            usage = dict(last.usage) if last is not None else {}
+            if last is not None and last.model:
+                model = last.model
+            metrics.update(
+                {
+                    "tool_call_count": len(last.tool_calls) if last is not None else len(tool_logs),
+                    "failed_tool_count": len(last.failed_tools) if last is not None else 0,
+                    "stopped_by_limit": bool(last.stopped_by_limit) if last is not None else False,
+                    "target_protocol": self.target.capabilities().protocol,
+                }
+            )
+        elif "tool" in task:
             tool_name = str(task["tool"])
             trace_run_id = self.agent.tracer.start(
                 f"eval:{task.get('id', 'unnamed')}:{tool_name}",
@@ -111,14 +146,41 @@ class EvalHarness:
                 }
             )
         duration_ms = int((time.time() - started) * 1000)
-        usage = dict(self.agent.last_llm_usage)
+        if self.agent is not None:
+            usage = dict(self.agent.last_llm_usage)
         estimated_cost = self._estimated_cost(usage)
-        score_report = self.score_report(task, answer, tool_logs, duration_ms=duration_ms, trace_run_id=trace_run_id, metrics=metrics)
+        score_report = self.score_report(
+            task,
+            answer,
+            tool_logs,
+            duration_ms=duration_ms,
+            trace_run_id=trace_run_id,
+            trace=trace,
+            metrics=metrics,
+        )
         checks = score_report.booleans()
-        passed = score_report.passed if checks else bool(answer.strip())
-        score = score_report.score
-        metrics["task_success"] = passed
-        metrics["first_pass_success"] = passed and not metrics.get("failed_tool_count") and not metrics.get("stopped_by_limit")
+        applicable = [item for item in score_report.checks if not item.skipped]
+        skipped_checks = [item for item in score_report.checks if item.skipped]
+        if applicable:
+            passed = score_report.passed
+            score = score_report.score
+            skipped = False
+            skip_reason = ""
+        elif skipped_checks:
+            passed = False
+            score = 0.0
+            skipped = True
+            skip_reason = skipped_checks[0].skip_reason or "no applicable checks"
+        else:
+            passed = bool(answer.strip())
+            score = score_report.score
+            skipped = False
+            skip_reason = ""
+        metrics["task_success"] = passed and not skipped
+        metrics["skipped"] = skipped
+        if skipped:
+            metrics["skip_reason"] = skip_reason
+        metrics["first_pass_success"] = passed and not skipped and not metrics.get("failed_tool_count") and not metrics.get("stopped_by_limit")
         eval_result = EvalResult(
             id=str(task.get("id", "unnamed")),
             passed=passed,
@@ -128,13 +190,57 @@ class EvalHarness:
             score_report=score_report.to_dict(),
             tool_logs=tool_logs,
             duration_ms=duration_ms,
-            model=self.config.model if self.agent.llm.available else "rule-mode",
+            model=model,
             usage=usage,
             estimated_cost_usd=estimated_cost,
             metrics=metrics,
+            skipped=skipped,
+            skip_reason=skip_reason,
         )
         self._cleanup_task(task)
         return eval_result
+
+    def _run_target_turns(self, task: dict[str, Any]) -> tuple[list[str], Trajectory | None]:
+        raw_turns = task.get("turns")
+        turns: list[Any] = list(raw_turns) if isinstance(raw_turns, list) else [task.get("input", "")]
+        history: list[dict[str, Any]] = []
+        tool_logs: list[str] = []
+        attachments = [str(item) for item in task.get("attachments", [])]
+        timeout_s = int(task.get("timeout_s", 120))
+        last: Trajectory | None = None
+        for turn in turns:
+            history.append({"role": "user", "content": str(turn)})
+            last = self.target.run(
+                RunRequest(
+                    task_id=str(task.get("id", "unnamed")),
+                    messages=list(history),
+                    attachments=attachments,
+                    timeout_s=timeout_s,
+                    metadata={"task": task},
+                )
+            )
+            tool_logs.extend(last.tool_logs)
+            history.append({"role": "assistant", "content": last.answer})
+        return tool_logs, last
+
+    def _skipped_result(self, task: dict[str, Any], started: float, reason: str) -> EvalResult:
+        return EvalResult(
+            id=str(task.get("id", "unnamed")),
+            passed=False,
+            score=0.0,
+            checks={},
+            answer="",
+            score_report={
+                "score": 0.0,
+                "passed": False,
+                "dimensions": {},
+                "checks": [{"name": "task", "passed": False, "skipped": True, "skip_reason": reason}],
+            },
+            duration_ms=int((time.time() - started) * 1000),
+            metrics={"skipped": True, "skip_reason": reason, "task_success": False},
+            skipped=True,
+            skip_reason=reason,
+        )
 
     def score(self, task: dict[str, Any], answer: str, tool_logs: list[str], *, duration_ms: int | None = None) -> dict[str, bool]:
         """Return legacy boolean checks for compatibility with existing callers."""
@@ -148,6 +254,7 @@ class EvalHarness:
         *,
         duration_ms: int | None = None,
         trace_run_id: str = "",
+        trace: dict[str, Any] | None = None,
         metrics: dict[str, Any] | None = None,
     ) -> ScoreReport:
         """Run registered scorers and return a weighted, explainable score report."""
@@ -157,6 +264,8 @@ class EvalHarness:
             tool_logs=tool_logs,
             duration_ms=duration_ms,
             agent=self.agent,
+            target=self.target,
+            trace=trace,
             trace_run_id=trace_run_id,
             metrics=metrics or {},
         )
@@ -356,11 +465,14 @@ class EvalHarness:
         return {
             "version": 1,
             "name": name,
+            "target": {"kind": getattr(self.target, "kind", "unknown"), **self.target.capabilities().to_dict()},
             "summary": self.detailed_summary(results),
             "tasks": {
                 result.id: {
                     "passed": result.passed,
                     "score": result.score,
+                    "skipped": result.skipped,
+                    "skip_reason": result.skip_reason,
                     "checks": result.checks,
                     "duration_ms": result.duration_ms,
                     "score_report": result.score_report,
@@ -483,6 +595,11 @@ class EvalHarness:
     def detailed_summary(self, results: list[EvalResult]) -> dict[str, Any]:
         """Add operational latency, usage, model, and cost dimensions."""
         summary = self.summary(results)
+        scored = [result for result in results if not result.skipped]
+        skipped = len(results) - len(scored)
+        summary["skipped"] = skipped
+        summary["failed"] = max(0, summary["total"] - summary["passed"] - skipped)
+        summary["avg_score"] = (sum(result.score for result in scored) / max(1, len(scored))) if scored else 0.0
         durations = sorted(result.duration_ms for result in results)
         p95_index = max(0, min(len(durations) - 1, int(len(durations) * 0.95 + 0.999) - 1)) if durations else 0
         summary.update({
@@ -491,8 +608,8 @@ class EvalHarness:
             "input_tokens": sum(int(result.usage.get("input_tokens", result.usage.get("prompt_tokens", 0)) or 0) for result in results),
             "output_tokens": sum(int(result.usage.get("output_tokens", result.usage.get("completion_tokens", 0)) or 0) for result in results),
             "models": sorted({result.model for result in results if result.model}),
-            "task_success_rate": sum(1 for result in results if result.metrics.get("task_success")) / max(1, len(results)),
-            "first_pass_success_rate": sum(1 for result in results if result.metrics.get("first_pass_success")) / max(1, len(results)),
+            "task_success_rate": sum(1 for result in scored if result.metrics.get("task_success")) / max(1, len(scored)),
+            "first_pass_success_rate": sum(1 for result in scored if result.metrics.get("first_pass_success")) / max(1, len(scored)),
             "tool_calls": sum(int(result.metrics.get("tool_call_count", 0)) for result in results),
         })
         return summary
@@ -508,7 +625,7 @@ def render_results(results: list[EvalResult]) -> str:
     passed = sum(1 for r in results if r.passed)
     lines = [f"Eval results: {passed}/{total} passed"]
     for result in results:
-        mark = "PASS" if result.passed else "FAIL"
+        mark = "SKIP" if result.skipped else ("PASS" if result.passed else "FAIL")
         lines.append(f"- {mark} {result.id} score={result.score:.2f} duration={result.duration_ms}ms checks={result.checks}")
     return "\n".join(lines)
 

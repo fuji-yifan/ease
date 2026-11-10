@@ -1,0 +1,564 @@
+<script setup lang="ts">
+import { onMounted, ref } from "vue";
+import { useRouter } from "vue-router";
+
+import AppCollapse from "../components/AppCollapse.vue";
+import AppEmptyState from "../components/AppEmptyState.vue";
+import AppIcon from "../components/AppIcon.vue";
+import AppPageHeader from "../components/AppPageHeader.vue";
+import ApplyCandidateModal from "../components/ApplyCandidateModal.vue";
+import DiffBlock from "../components/DiffBlock.vue";
+import StatusChip from "../components/StatusChip.vue";
+import { useAppToast } from "../composables/useAppToast";
+import {
+  applyCandidate,
+  errorMessage,
+  exportCandidate,
+  getSuggestions,
+  patchCandidate,
+  runAblation,
+  verifyCandidate,
+} from "../api";
+import type { Ablation, Suggestion } from "../types";
+
+const props = defineProps<{ id: string }>();
+const router = useRouter();
+const toast = useAppToast();
+
+const items = ref<Suggestion[]>([]);
+const loading = ref(true);
+const refreshing = ref(false);
+const actingId = ref("");
+const ablation = ref<Ablation | null>(null);
+const ablationLoading = ref(false);
+
+const applyOpen = ref(false);
+const applyTarget = ref<Suggestion | null>(null);
+const applyBusy = ref(false);
+
+type Tone = "primary" | "success" | "warning" | "danger" | "info" | "secondary";
+
+const STATUS_LABELS: Record<string, string> = {
+  proposed: "待处理",
+  accepted: "已接受",
+  dismissed: "已忽略",
+  verified: "已验证",
+  rejected: "未通过",
+  exported: "已导出",
+  applying: "写回中",
+  applied: "已写回",
+};
+
+const ablationColumns = [
+  { key: "title", label: "候选" },
+  { key: "related_experience", label: "命中经验", width: 100, thAlign: "right" as const, tdAlign: "right" as const },
+  { key: "without", label: "无经验状态", width: 130 },
+  { key: "with", label: "有经验状态", width: 130 },
+];
+
+const evidenceColumns = [
+  { key: "task", label: "任务", width: 120 },
+  { key: "check", label: "断言" },
+  { key: "expected", label: "期望" },
+  { key: "observed", label: "观察" },
+];
+
+const verificationColumns = [
+  { key: "task_id", label: "任务", width: 140 },
+  { key: "before_score", label: "前分", width: 90, thAlign: "right" as const, tdAlign: "right" as const },
+  { key: "after_score", label: "后分", width: 90, thAlign: "right" as const, tdAlign: "right" as const },
+  { key: "before_passed", label: "前通过", width: 100 },
+  { key: "after_passed", label: "后通过", width: 100 },
+];
+
+onMounted(load);
+
+function statusLabel(status?: string): string {
+  return STATUS_LABELS[status ?? ""] ?? status ?? "";
+}
+
+function statusTone(status?: string): Tone {
+  if (status === "verified" || status === "exported" || status === "accepted" || status === "applied") {
+    return "success";
+  }
+  if (status === "rejected") return "danger";
+  if (status === "dismissed") return "secondary";
+  return "warning";
+}
+
+function riskTone(risk: string): Tone {
+  if (risk === "high") return "danger";
+  if (risk === "medium") return "warning";
+  return "success";
+}
+
+async function setStatus(item: Suggestion, status: "accepted" | "dismissed") {
+  actingId.value = item.id;
+  try {
+    await patchCandidate(item.id, status);
+    toast.success(status === "accepted" ? "已接受该建议" : "已忽略该建议");
+    await load();
+  } catch (error) {
+    toast.error(errorMessage(error));
+  } finally {
+    actingId.value = "";
+  }
+}
+
+async function verify(item: Suggestion) {
+  actingId.value = item.id;
+  try {
+    const result = await verifyCandidate(item.id);
+    const verification = result.verification;
+    if (verification.status === "verified") toast.success("影子重跑通过，评分未回归");
+    else toast.warning(`影子重跑未通过：${verification.detail ?? verification.status}`);
+    await load();
+  } catch (error) {
+    toast.error(errorMessage(error));
+  } finally {
+    actingId.value = "";
+  }
+}
+
+function openApply(item: Suggestion) {
+  applyTarget.value = item;
+  applyOpen.value = true;
+}
+
+async function confirmApply() {
+  const target = applyTarget.value;
+  if (!target) return;
+  applyBusy.value = true;
+  try {
+    const result = await applyCandidate(target.id, { confirm: true });
+    applyOpen.value = false;
+    toast.success(
+      result.eval?.status === "pending_reload"
+        ? `已写回 ${result.change.files.length} 个文件；外部目标需重新构建/重启后，在变更记录中点击「重新评测」`
+        : `已写回 ${result.change.files.length} 个文件，正在后台重跑受影响任务`,
+    );
+    router.push(`/projects/${result.change.project_id}/changes?change=${result.change.id}`);
+  } catch (error) {
+    toast.error(errorMessage(error));
+  } finally {
+    applyBusy.value = false;
+  }
+}
+
+async function exportToOutbox(item: Suggestion) {
+  actingId.value = item.id;
+  try {
+    const result = await exportCandidate(item.id);
+    toast.success(result.has_diff ? `已导出 patch：${result.diff_path}` : `已导出说明：${result.preview_path}`);
+    await load();
+  } catch (error) {
+    toast.error(errorMessage(error));
+  } finally {
+    actingId.value = "";
+  }
+}
+
+async function loadAblation() {
+  ablationLoading.value = true;
+  try {
+    ablation.value = await runAblation(props.id);
+  } catch (error) {
+    toast.error(errorMessage(error));
+  } finally {
+    ablationLoading.value = false;
+  }
+}
+
+async function load(refresh = false) {
+  if (refresh) refreshing.value = true;
+  else loading.value = true;
+  try {
+    items.value = await getSuggestions(props.id, refresh);
+  } catch (error) {
+    toast.error(errorMessage(error));
+  } finally {
+    loading.value = false;
+    refreshing.value = false;
+  }
+}
+
+function categoryLabel(category: string): string {
+  const map: Record<string, string> = {
+    prompt: "提示词",
+    safety: "安全",
+    tool_use: "工具调用",
+    efficiency: "效率",
+    observability: "可观测性",
+    capability: "能力接入",
+  };
+  return map[category] ?? category;
+}
+
+function guidanceLines(guidance: string): string[] {
+  return guidance
+    .split("\n")
+    .map((line) => line.replace(/^-\s*/, "").trim())
+    .filter(Boolean);
+}
+
+async function copyDiff(diff: string) {
+  try {
+    await navigator.clipboard.writeText(diff);
+    toast.success("diff 已复制");
+  } catch {
+    toast.warning("浏览器不允许剪贴板访问，请手动选择复制");
+  }
+}
+
+function evidenceText(value?: string): string {
+  return value ?? "—";
+}
+</script>
+
+<template>
+  <AppPageHeader
+    title="建议中心"
+    subtitle="基于本次评测证据生成的改进建议。默认只读；通过影子验证的候选可以显式写回源码，并在变更记录中回退。"
+    back
+    back-label="返回评测"
+    @back="router.push(`/runs/${props.id}`)"
+  >
+    <template #actions>
+      <VaButton preset="secondary" class="ease-btn-outline" :loading="refreshing" @click="load(true)">
+        <AppIcon name="refresh" :size="16" />
+        重新生成
+      </VaButton>
+    </template>
+  </AppPageHeader>
+
+  <VaAlert color="info" title="受控写回" border="left" class="block-gap">
+    候选默认只读。只有「已验证」的候选才会出现「写回源码」入口：写回前会展示文件与行级 diff，并创建 EASE 快照，之后可在「变更记录」页按快照精确回退。
+  </VaAlert>
+
+  <div class="panel">
+    <div class="ablation-head">
+      <div>
+        <h2 class="panel-title tight">RAG 经验库消融</h2>
+        <p class="page-sub">
+          同一批候选分别在没有经验库、以及附加历史经验教训的情况下影子重跑，对比验证通过率。
+        </p>
+      </div>
+      <VaButton preset="secondary" class="ease-btn-outline" :loading="ablationLoading" @click="loadAblation">运行消融对比</VaButton>
+    </div>
+
+    <div v-if="ablation" class="ablation-result">
+      <div class="chip-row">
+        <StatusChip
+          :label="`无经验：${ablation.summary.without_experience.verified}/${ablation.summary.without_experience.candidates}（${ablation.summary.without_experience.rate}）`"
+          tone="info"
+        />
+        <StatusChip
+          :label="`有经验：${ablation.summary.with_experience.verified}/${ablation.summary.with_experience.candidates}（${ablation.summary.with_experience.rate}）`"
+          tone="success"
+        />
+        <StatusChip
+          :label="`通过率变化 ${ablation.summary.verified_rate_delta}`"
+          :tone="ablation.summary.verified_rate_delta >= 0 ? 'success' : 'danger'"
+        />
+      </div>
+      <div class="table-wrap">
+        <VaDataTable class="ease-table" :items="ablation.candidates" :columns="ablationColumns">
+          <template #cell(title)="{ rowData }">
+            <span class="cell-strong">{{ rowData.title }}</span>
+          </template>
+          <template #cell(without)="{ rowData }">
+            {{ statusLabel(rowData.without_experience.status) }}
+          </template>
+          <template #cell(with)="{ rowData }">
+            {{ statusLabel(rowData.with_experience.status) }}
+          </template>
+        </VaDataTable>
+      </div>
+    </div>
+  </div>
+
+  <VaInnerLoading :loading="loading">
+    <div v-if="items.length">
+      <article v-for="item in items" :key="item.id" class="suggestion-card">
+        <div class="suggestion-head">
+          <div class="suggestion-info">
+            <h2 class="suggestion-title">{{ item.title }}</h2>
+            <div class="chip-row">
+              <StatusChip :label="categoryLabel(item.category)" tone="info" />
+              <StatusChip :label="`风险：${item.risk}`" :tone="riskTone(item.risk)" />
+              <StatusChip :label="`置信度 ${item.confidence}`" tone="info" />
+              <StatusChip :label="statusLabel(item.status)" :tone="statusTone(item.status)" />
+            </div>
+          </div>
+          <div class="suggestion-actions">
+            <div class="mono muted">{{ item.id }}</div>
+            <div class="chip-row actions">
+              <VaButton
+                size="small"
+                class="ease-btn-primary"
+                :loading="actingId === item.id"
+                @click="setStatus(item, 'accepted')"
+              >
+                接受
+              </VaButton>
+              <VaButton
+                size="small"
+                preset="secondary"
+                class="ease-btn-outline"
+                :loading="actingId === item.id"
+                @click="setStatus(item, 'dismissed')"
+              >
+                忽略
+              </VaButton>
+              <VaButton
+                size="small"
+                preset="secondary"
+                class="ease-btn-outline"
+                :loading="actingId === item.id"
+                @click="verify(item)"
+              >
+                影子验证
+              </VaButton>
+              <VaButton
+                v-if="item.status === 'verified' && item.files.length"
+                size="small"
+                class="ease-btn-primary"
+                :loading="applyBusy && applyTarget?.id === item.id"
+                :disabled="actingId === item.id"
+                @click="openApply(item)"
+              >
+                <AppIcon name="history" :size="16" />
+                写回源码
+              </VaButton>
+              <VaButton
+                size="small"
+                preset="secondary"
+                class="ease-btn-outline"
+                :loading="actingId === item.id"
+                @click="exportToOutbox(item)"
+              >
+                导出 outbox
+              </VaButton>
+            </div>
+          </div>
+        </div>
+
+        <p class="suggestion-rationale">{{ item.rationale }}</p>
+
+        <div v-if="guidanceLines(item.guidance).length" class="guidance-block">
+          <h3 class="panel-title small">建议做法</h3>
+          <ul class="guidance-list">
+            <li v-for="(line, index) in guidanceLines(item.guidance)" :key="index">{{ line }}</li>
+          </ul>
+        </div>
+
+        <div v-if="item.files.length" class="collapse-block">
+          <AppCollapse v-for="file in item.files" :key="file.path" :title="`diff · ${file.path}`">
+            <div class="copy-row">
+              <VaButton size="small" preset="secondary" class="ease-btn-outline" @click="copyDiff(file.diff)">
+                <AppIcon name="copy" :size="16" />
+                复制 diff
+              </VaButton>
+            </div>
+            <DiffBlock :diff="file.diff" max-height="42vh" />
+          </AppCollapse>
+        </div>
+
+        <div v-if="item.evidence.length" class="collapse-block">
+          <AppCollapse :title="`证据 · ${item.evidence.length} 条`">
+            <div class="table-wrap">
+              <VaDataTable class="ease-table" :items="item.evidence" :columns="evidenceColumns">
+                <template #cell(task)="{ rowData }">
+                  <span class="mono">{{ rowData.task }}</span>
+                </template>
+                <template #cell(check)="{ rowData }">
+                  <span class="mono">{{ rowData.check }}</span>
+                </template>
+                <template #cell(expected)="{ rowData }">{{ evidenceText(rowData.expected) }}</template>
+                <template #cell(observed)="{ rowData }">{{ evidenceText(rowData.observed) }}</template>
+              </VaDataTable>
+            </div>
+          </AppCollapse>
+        </div>
+
+        <div v-if="item.verification && item.verification.status" class="collapse-block">
+          <AppCollapse :title="`影子验证 · ${statusLabel(item.verification.status)}`">
+            <div class="chip-row verification-chips">
+              <StatusChip
+                :label="item.verification.detail ?? item.verification.status"
+                :tone="item.verification.ok ? 'success' : 'danger'"
+              />
+              <StatusChip
+                :label="`前 ${item.verification.before_avg ?? '—'} → 后 ${item.verification.after_avg ?? '—'}`"
+                tone="info"
+              />
+              <StatusChip
+                :label="`Δ ${item.verification.delta ?? '—'}`"
+                :tone="(item.verification.delta ?? 0) >= 0 ? 'success' : 'danger'"
+              />
+            </div>
+            <div v-if="item.verification.tasks?.length" class="table-wrap">
+              <VaDataTable
+                class="ease-table"
+                :items="item.verification.tasks"
+                :columns="verificationColumns"
+              >
+                <template #cell(task_id)="{ rowData }">
+                  <span class="mono">{{ rowData.task_id }}</span>
+                </template>
+                <template #cell(before_passed)="{ rowData }">
+                  {{ rowData.before_passed ? "是" : "否" }}
+                </template>
+                <template #cell(after_passed)="{ rowData }">
+                  {{ rowData.after_passed ? "是" : "否" }}
+                </template>
+              </VaDataTable>
+            </div>
+            <pre v-if="item.verification.overlay" class="diff-block verification-overlay">{{ item.verification.overlay }}</pre>
+          </AppCollapse>
+        </div>
+
+        <div v-if="item.related_experience?.length" class="collapse-block">
+          <AppCollapse :title="`相关经验 · ${item.related_experience.length} 条`">
+            <div
+              v-for="exp in item.related_experience"
+              :key="exp.id"
+              class="related-experience"
+            >
+              <div class="chip-row related-head">
+                <StatusChip :label="categoryLabel(exp.category)" tone="info" />
+                <span class="cell-strong">{{ exp.title }}</span>
+                <StatusChip v-if="exp.similarity" :label="`相似度 ${exp.similarity}`" tone="info" />
+              </div>
+              <p class="related-lesson">{{ exp.lesson }}</p>
+            </div>
+          </AppCollapse>
+        </div>
+      </article>
+    </div>
+
+    <div v-else-if="!loading" class="panel">
+      <AppEmptyState
+        icon="check"
+        title="本次没有需要修改的地方"
+        description="所有可打分任务都通过，或目标能力不足导致断言被跳过。可以先补齐能力接入再重新评测。"
+      />
+    </div>
+  </VaInnerLoading>
+
+  <ApplyCandidateModal v-model="applyOpen" :candidate="applyTarget" :busy="applyBusy" @confirm="confirmApply" />
+</template>
+
+<style scoped>
+.ablation-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.panel-title.tight {
+  margin-bottom: 4px;
+}
+
+.panel-title.small {
+  font-size: 14px;
+  margin-bottom: 8px;
+}
+
+/* The yellow rule marks panel-level headings only; this is a sub-label. */
+.panel-title.small::before {
+  content: none;
+}
+
+.ablation-result {
+  margin-top: 16px;
+}
+
+.chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.suggestion-info {
+  min-width: 0;
+  flex: 1;
+}
+
+.suggestion-head .chip-row {
+  margin-top: 8px;
+}
+
+.suggestion-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.suggestion-actions .actions {
+  justify-content: flex-end;
+}
+
+.cell-strong {
+  font-weight: 500;
+}
+
+.guidance-block {
+  margin-bottom: 16px;
+}
+
+.collapse-block {
+  margin-top: 8px;
+}
+
+.copy-row {
+  display: flex;
+  justify-content: flex-end;
+  margin-bottom: 8px;
+}
+
+.verification-chips {
+  margin-bottom: 12px;
+}
+
+.verification-overlay {
+  margin-top: 12px;
+}
+
+.related-experience {
+  padding: 16px;
+  margin-bottom: 8px;
+  border: 1px solid var(--ease-line);
+  border-radius: var(--ease-radius-md);
+  background: var(--ease-surface-alt);
+}
+
+.related-head {
+  align-items: center;
+  margin-bottom: 8px;
+}
+
+.related-lesson {
+  margin: 0;
+  white-space: pre-wrap;
+  font-size: 14px;
+  line-height: 1.6;
+}
+
+@media (max-width: 639px) {
+  .ablation-head {
+    flex-direction: column;
+  }
+
+  .suggestion-actions {
+    align-items: flex-start;
+    width: 100%;
+  }
+
+  .suggestion-actions .actions {
+    justify-content: flex-start;
+  }
+}
+</style>

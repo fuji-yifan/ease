@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shlex
 import sys
+import time
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from evolva.agent.core import EvolvaAgent
+from evolva.compat import resolve_home
 from evolva.agent.dream import DreamEngine
 from evolva.agent.evolution_analyzer import EvalEvolutionAnalyzer, TraceEvolutionAnalyzer, apply_proposals, render_analysis, render_reports
 from evolva.config import AgentConfig
@@ -20,6 +23,10 @@ from evolva.eval.harness import EvalHarness, render_gate, render_results
 from evolva.loops import LoopDraftSession, LoopRunner, render_confirmed_draft, render_loop_draft, render_loop_result, render_loop_specs, render_loop_validation, validate_loop_spec
 from evolva.loops.planner import is_natural_language_loop
 from evolva.maintenance.optimizer import run_daily_optimization
+from evolva.project.advisor import write_suggestions
+from evolva.project.discover import default_manifest_path, discover_project, render_manifest, resolve_input_path, write_manifest
+from evolva.project.manifest import ProjectSpec
+from evolva.project.taskset_gen import LLMGenerationError, default_taskset_path, generate_tasks, write_taskset
 from evolva.tui import run_fullscreen_tui, run_tui
 from evolva.workflow.engine import WorkflowEngine
 
@@ -570,7 +577,176 @@ def eval_cmd(args: argparse.Namespace) -> int:
     return 0 if gate.ok else 1
 
 
+def serve_cmd(args: argparse.Namespace) -> int:
+    """Start the EASE web API."""
+    try:
+        import uvicorn
+
+        from evolva.web.app import create_app
+    except ImportError:
+        print("Web dependencies are missing. Install them with: pip install -e '.[web]'")
+        return 2
+    app = create_app(db_path=args.db, clinic_home=args.home)
+    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+    return 0
+
+
+def mcp_server_cmd(args: argparse.Namespace) -> int:
+    """Expose EASE as an MCP stdio server."""
+    from evolva.web.mcp_server import main as serve_mcp
+
+    return serve_mcp(db_path=args.db, clinic_home=args.home)
+
+
+def init_cmd(args: argparse.Namespace) -> int:
+    """Auto-detect a project directory and write an EASE-side manifest."""
+    try:
+        discovery = discover_project(args.project)
+    except FileNotFoundError as exc:
+        print(str(exc))
+        return 2
+    if discovery.existing_manifest is not None:
+        print(f"检测到已有 manifest：{discovery.existing_manifest}，直接使用，不覆盖。")
+        if args.json:
+            print(json.dumps(discovery.manifest, ensure_ascii=False, indent=2))
+        return 0
+    if not discovery.writable:
+        print("无法自动生成 manifest：")
+        for warning in discovery.warnings or discovery.notes:
+            print(f"- {warning}")
+        return 1
+    if args.dry_run:
+        print(render_manifest(discovery.manifest))
+        for note in discovery.notes:
+            print(f"# note: {note}")
+        for warning in discovery.warnings:
+            print(f"# warning: {warning}")
+        return 0
+    home = resolve_input_path(args.home).resolve() if args.home else resolve_home()
+    destination = resolve_input_path(args.out).resolve() if args.out else default_manifest_path(discovery, home)
+    if destination.exists() and not args.force:
+        print(f"目标文件已存在：{destination}（加 --force 覆盖）")
+        return 1
+    try:
+        path = write_manifest(discovery, destination)
+    except ValueError as exc:
+        print(str(exc))
+        return 2
+    if args.json:
+        print(json.dumps({**discovery.to_dict(), "written": str(path)}, ensure_ascii=False, indent=2))
+    else:
+        for note in discovery.notes:
+            print(f"- {note}")
+        for warning in discovery.warnings:
+            print(f"! {warning}")
+        print(f"manifest: {path}")
+        print(f"下一步：evolva run --project {path} --taskset <taskset.jsonl> --target managed")
+    return 0
+
+
+def run_cmd(args: argparse.Namespace) -> int:
+    """Evaluate a local agent project through a declared target connector."""
+    project = ProjectSpec.from_file(args.project)
+    try:
+        target = project.build_target(args.target)
+    except ValueError as exc:
+        print(str(exc))
+        return 2
+    home = Path(args.out).expanduser().resolve() if args.out else resolve_home() / "projects" / project.id
+    out_dir = home / "reports"
+    harness = EvalHarness(AgentConfig(root=project.root, eval_results_dir=out_dir), target=target)
+    try:
+        results = harness.run_file(Path(args.taskset).expanduser().resolve())
+    finally:
+        target.close()
+    gate = harness.gate(
+        results,
+        baseline_path=args.baseline,
+        min_score=args.min_score,
+        no_regression=args.no_regression,
+        name=Path(args.taskset).stem,
+    )
+    payload = harness.report_payload(results, name=Path(args.taskset).stem)
+    payload["gate"] = {"ok": gate.ok, "messages": gate.messages, "regressions": gate.regressions}
+    out_dir.mkdir(parents=True, exist_ok=True)
+    report_path = out_dir / f"{payload['name']}_{time.strftime('%Y%m%d_%H%M%S')}.json"
+    tasks = [
+        json.loads(line)
+        for line in Path(args.taskset).expanduser().read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    suggestions = write_suggestions(report_path, payload, spec=project, tasks=tasks)
+    suggestions_path = report_path.with_name(f"{report_path.stem}.suggestions.json")
+    payload["suggestions_path"] = str(suggestions_path)
+    report_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(render_results(results))
+        summary = payload["summary"]
+        print(
+            f"- total={summary['total']} passed={summary['passed']} failed={summary['failed']} "
+            f"skipped={summary['skipped']} avg_score={summary['avg_score']:.3f}"
+        )
+        print(render_gate(gate))
+        print(f"- report: {report_path}")
+        print(f"- suggestions: {len(suggestions)} -> {suggestions_path} (read-only, never written back)")
+    return 0 if gate.ok else 1
+
+
+def taskset_generate_cmd(args: argparse.Namespace) -> int:
+    home = Path(args.home).expanduser() if args.home else resolve_home()
+    try:
+        draft = generate_tasks(args.project, mode=args.mode, limit=args.limit, clinic_home=home)
+    except LLMGenerationError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2 if exc.unavailable else 1
+    except (OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    if args.dry_run:
+        if args.json:
+            print(json.dumps(draft.to_dict(), ensure_ascii=False, indent=2))
+        else:
+            print(draft.jsonl, end="")
+        return 0
+
+    name = str(args.name)
+    if not name.endswith(".jsonl"):
+        name += ".jsonl"
+    allowed_root = None
+    if args.out:
+        destination = resolve_input_path(args.out)
+        if destination.suffix.lower() != ".jsonl":
+            destination = destination.with_suffix(".jsonl")
+    else:
+        destination = default_taskset_path(draft.project_id, home, name)
+        allowed_root = Path(home).expanduser().resolve() / "projects" / draft.project_id / "tasksets"
+        if destination.exists() and not args.force:
+            stem = name[: -len(".jsonl")]
+            destination = default_taskset_path(
+                draft.project_id, home, f"{stem}-{time.strftime('%Y%m%d-%H%M%S')}.jsonl"
+            )
+    try:
+        path = write_taskset(draft, destination, allowed_root=allowed_root, force=args.force)
+    except (FileExistsError, PermissionError, OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        payload = {**draft.to_dict(), "path": str(path), "written": True}
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(f"Wrote {len(draft.tasks)} tasks -> {path}")
+        for warning in draft.warnings:
+            print(f"warning: {warning}")
+    return 0
+
+
 def taskset_cmd(args: argparse.Namespace) -> int:
+    if args.taskset_cmd == "generate":
+        return taskset_generate_cmd(args)
     config = config_from_args(args)
     if args.taskset_cmd == "health":
         result = taskset_tools.taskset_tool_health(config.mcp_config_file)
@@ -942,7 +1118,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-tools", action="store_true", help="Hide the TUI tool log panel at startup")
     parser.add_argument("--fullscreen", action="store_true", help="Use the legacy full-screen curses TUI")
     parser.add_argument("--root", type=Path, help="Project root for sandbox, runtime state, traces, memory, and repo index; defaults to the current directory or EVOLVA_ROOT")
-    sub = parser.add_subparsers(dest="cmd", required=False, metavar="{tui,ask,trace,metrics,migrate,sandbox,eval,taskset,evolve,optimize,dream,loop,workflow,mcp,rag}")
+    sub = parser.add_subparsers(dest="cmd", required=False, metavar="{tui,ask,trace,metrics,migrate,sandbox,eval,run,serve,taskset,evolve,optimize,dream,loop,workflow,mcp,rag}")
     tui_p = sub.add_parser("tui", help="Open the Evolva TUI workbench explicitly")
     tui_p.add_argument("--yes", action="store_true", help="Approve shell/python tools without prompting")
     tui_p.add_argument("--no-tools", action="store_true", help="Hide the tool log panel at startup")
@@ -1041,11 +1217,54 @@ def build_parser() -> argparse.ArgumentParser:
     eval_p.add_argument("--max-cost-usd", type=float, help="Fail when estimated aggregate model cost exceeds this threshold")
     eval_p.set_defaults(func=eval_cmd)
 
+    init_p = sub.add_parser("init", help="EASE: auto-detect a project directory and write a manifest")
+    init_p.add_argument("--project", required=True, type=lambda s: Path(s), help="Project root directory (or an existing manifest)")
+    init_p.add_argument("--out", type=lambda s: Path(s), help="Manifest output path; defaults to <ease_home>/projects/<id>/project.yaml")
+    init_p.add_argument("--home", type=lambda s: Path(s), help="EASE state directory (default: ~/.ease)")
+    init_p.add_argument("--dry-run", action="store_true", help="Print the generated manifest without writing")
+    init_p.add_argument("--force", action="store_true", help="Overwrite an existing manifest at --out")
+    init_p.add_argument("--json", action="store_true", help="Print JSON output")
+    init_p.set_defaults(func=init_cmd)
+
+    run_p = sub.add_parser("run", help="EASE: evaluate a local agent project through a manifest target")
+    run_p.add_argument("--project", required=True, type=lambda s: Path(s), help="Path to project.yaml")
+    run_p.add_argument("--taskset", required=True, type=lambda s: Path(s), help="JSONL task set")
+    run_p.add_argument("--target", required=True, help="Target name declared in the manifest")
+    run_p.add_argument("--out", type=lambda s: Path(s), help="EASE-side output dir; never written into the project")
+    run_p.add_argument("--baseline", type=lambda s: Path(s), help="Baseline report for regression comparison")
+    run_p.add_argument("--min-score", type=float, help="Require the average score to reach this value")
+    run_p.add_argument("--no-regression", action="store_true", help="Fail if any baseline task regresses")
+    run_p.add_argument("--json", action="store_true", help="Print the full report payload as JSON")
+    run_p.set_defaults(func=run_cmd)
+
+    serve_p = sub.add_parser("serve", help="EASE: start the local web API")
+    serve_p.add_argument("--host", default="127.0.0.1", help="Bind address; keep localhost unless you set a token")
+    serve_p.add_argument("--port", type=int, default=8787, help="HTTP port")
+    serve_p.add_argument("--db", type=lambda s: Path(s), help="SQLite database path")
+    serve_p.add_argument("--home", type=lambda s: Path(s), help="EASE state directory (default: ~/.ease)")
+    serve_p.set_defaults(func=serve_cmd)
+
+    mcp_server_p = sub.add_parser("mcp-server", help="EASE: expose EASE tools over MCP stdio")
+    mcp_server_p.add_argument("--db", type=lambda s: Path(s), help="SQLite database path")
+    mcp_server_p.add_argument("--home", type=lambda s: Path(s), help="EASE state directory (default: ~/.ease)")
+    mcp_server_p.set_defaults(func=mcp_server_cmd)
+
     taskset_p = sub.add_parser("taskset", help="Automation: inspect and dry-run task-set rows")
     taskset_sub = taskset_p.add_subparsers(dest="taskset_cmd", required=True)
     taskset_health = taskset_sub.add_parser("health", help="Report optional OCR/PDF/audio/video/web tools for stronger task-set coverage")
     taskset_health.add_argument("--json", action="store_true", help="Print JSON health report")
     taskset_health.set_defaults(func=taskset_cmd)
+    taskset_generate = taskset_sub.add_parser("generate", help="Generate an eval taskset JSONL for a project")
+    taskset_generate.add_argument("--project", required=True, help="Project root directory or manifest path")
+    taskset_generate.add_argument("--mode", choices=("rules", "auto", "llm"), default="rules", help="Generation mode (default: rules)")
+    taskset_generate.add_argument("--limit", type=int, default=12, help="Maximum number of generated tasks")
+    taskset_generate.add_argument("--out", help="Output .jsonl path (default: EASE home)")
+    taskset_generate.add_argument("--home", help="EASE state directory (default: ~/.ease)")
+    taskset_generate.add_argument("--name", default="generated", help="File name under EASE home")
+    taskset_generate.add_argument("--dry-run", action="store_true", help="Print JSONL without writing")
+    taskset_generate.add_argument("--force", action="store_true", help="Overwrite an existing taskset file")
+    taskset_generate.add_argument("--json", action="store_true", help="Print JSON result")
+    taskset_generate.set_defaults(func=taskset_cmd)
     taskset_inspect = taskset_sub.add_parser("inspect-file", help="Preview one task-set attachment and optionally run deeper media/OCR/PDF tools")
     taskset_inspect.add_argument("path", type=lambda s: __import__("pathlib").Path(s), help="Attachment path to inspect")
     taskset_inspect.add_argument("--max-chars", type=int, default=20000, help="Text output budget")
@@ -1225,7 +1444,32 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def load_local_env(path: Path | None = None) -> None:
+    """Load KEY=VALUE pairs from <ease_home>/env without overriding real env vars."""
+    target = path or resolve_home() / "env"
+    try:
+        lines = target.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return
+    for line in lines:
+        text = line.strip()
+        if not text or text.startswith("#"):
+            continue
+        if text.startswith("export "):
+            text = text[len("export "):].strip()
+        key, separator, value = text.partition("=")
+        key = key.strip()
+        if not separator or not key:
+            continue
+        value = value.strip().strip('"').strip("'")
+        if key not in os.environ:
+            os.environ[key] = value
+
+
 def main(argv: list[str] | None = None) -> int:
+    # Tests call main() in-process; never let them load the user's real secrets.
+    if "pytest" not in sys.modules:
+        load_local_env()
     parser = build_parser()
     args = parser.parse_args(argv)
     if getattr(args, "chat", False) and not getattr(args, "cmd", None):

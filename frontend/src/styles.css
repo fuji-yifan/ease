@@ -1,0 +1,1590 @@
+:root {
+  color-scheme: light;
+
+  /* Spacing scale — keep every margin, padding and gap on these steps. */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-10: 40px;
+  --space-12: 48px;
+  --space-16: 64px;
+
+  /* Brand & accents */
+  --ease-accent: #f9c828;
+  --ease-accent-hover: #ffd84a;
+  --ease-accent-soft: #fdf3cf;
+  --ease-accent-ink: #6b5300;
+  --ease-coral: #fa6b5c;
+  --ease-coral-soft: #fdeae6;
+  --ease-coral-ink: #b23a28;
+
+  --ease-primary: #242424;
+  --ease-primary-strong: #000000;
+  --ease-primary-soft: rgba(36, 36, 36, 0.07);
+  --ease-primary-ring: rgba(249, 200, 40, 0.32);
+  --ease-brand-bg: #f9c828;
+  --ease-brand-ink: #1c1a16;
+  --ease-nav-active-bg: #242424;
+  --ease-nav-active-ink: #f9c828;
+
+  /* Actions */
+  --ease-action-bg: #242424;
+  --ease-action-bg-hover: #0b0b0b;
+  --ease-action-ink: #ffffff;
+
+  /* Surfaces */
+  --ease-bg: #f2efe8;
+  --ease-surface: #ffffff;
+  --ease-surface-alt: #f7f4ed;
+  --ease-surface-strong: #efe9de;
+  --ease-hover: rgba(36, 31, 22, 0.045);
+  --ease-table-row-hover: #f9f9f9;
+  --ease-ink: #1c1a16;
+  --ease-ink-soft: #423e37;
+  --ease-muted: #8c877c;
+  --ease-line: #eae5da;
+  --ease-line-strong: #d9d2c4;
+
+  /* Semantics */
+  --ease-success: #3e8e5f;
+  --ease-success-ink: #2e6e4a;
+  --ease-success-soft: #eaf4ee;
+  --ease-success-line: rgba(62, 142, 95, 0.2);
+  --ease-warning: #d99a00;
+  --ease-warning-ink: #966c00;
+  --ease-warning-soft: #fbf0cf;
+  --ease-warning-line: rgba(217, 154, 0, 0.26);
+  --ease-danger: #e2543f;
+  --ease-danger-ink: #b23a28;
+  --ease-danger-soft: #fcebe6;
+  --ease-danger-line: rgba(226, 84, 63, 0.24);
+  --ease-info: #6b7a8f;
+  --ease-info-ink: #4f5d70;
+  --ease-info-soft: #eef1f5;
+  --ease-info-line: rgba(107, 122, 143, 0.22);
+
+  /* Code */
+  --ease-code-bg: #242424;
+  --ease-code-ink: #efe9dc;
+
+  /* Dark feature card */
+  --ease-dark-card: #242424;
+  --ease-dark-ink: #f8f4ea;
+  --ease-dark-muted: #a8a296;
+  --ease-dark-line: rgba(255, 255, 255, 0.1);
+
+  /* Chrome */
+  --ease-navbar-bg: rgba(242, 239, 232, 0.82);
+  --ease-backdrop: rgba(28, 26, 22, 0.38);
+  --ease-shadow: 0 4px 20px rgba(36, 31, 22, 0.04);
+  --ease-shadow-hover: 0 10px 30px rgba(36, 31, 22, 0.08);
+  --ease-btn-bg: var(--ease-surface);
+  --ease-btn-bg-hover: var(--ease-surface-alt);
+  --ease-shadow-card: 0 2px 10px rgba(36, 31, 22, 0.03),
+    0 14px 36px -22px rgba(36, 31, 22, 0.16);
+  --ease-popover-shadow: 0 28px 70px -26px rgba(36, 31, 22, 0.3);
+  --ease-modal-shadow: 0 24px 60px rgba(36, 31, 22, 0.14);
+  --ease-modal-overlay: rgba(244, 242, 237, 0.75);
+  --ease-modal-field-bg: #f9f9f9;
+  --ease-modal-field-bg-focus: #ffffff;
+  --ease-sidebar-width: 240px;
+  --ease-sidebar-collapsed: 84px;
+  --ease-navbar-height: 64px;
+
+  --ease-radius-xl: 20px;
+  --ease-radius-lg: 16px;
+  --ease-radius-md: 12px;
+  --ease-radius-sm: 8px;
+  --ease-radius-xs: 6px;
+  --ease-radius-pill: 999px;
+
+  /* Vuestic component tuning */
+  --ease-font: "Poppins", "Segoe UI Variable Text", "Segoe UI", -apple-system,
+    BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI",
+    "Microsoft YaHei", system-ui, sans-serif;
+  --va-font-family: var(--ease-font);
+  --va-letter-spacing: 0;
+  --va-block-border-radius: var(--ease-radius-lg);
+  --va-block-border: 1px solid var(--ease-line);
+  --va-block-box-shadow: none;
+  --va-form-element-border-radius: var(--ease-radius-sm);
+  --va-form-element-border-width: 1px;
+  --va-inner-loading-min-width: 0;
+  --va-input-wrapper-min-height: 40px;
+  --va-input-wrapper-horizontal-padding: 0.8rem;
+  --va-button-border-radius: var(--ease-radius-sm);
+  --va-button-sm-border-radius: var(--ease-radius-xs);
+  --va-button-lg-border-radius: var(--ease-radius-sm);
+  /* Button text mirrors body copy (14px) with a touch of tracking so pill
+     labels read as deliberate UI text, not oversized link text. */
+  --va-button-font-size: 0.875rem;
+  --va-button-font-weight: 500;
+  --va-button-letter-spacing: 0;
+  --va-button-line-height: 1.25rem;
+  --va-button-content-px: 1.25rem;
+  --va-button-content-py: 0.5rem;
+  --va-button-size: 2.5rem;
+  --va-button-icons-spacing: 0.5rem;
+  --va-button-sm-font-size: 0.875rem;
+  --va-button-sm-letter-spacing: 0;
+  --va-button-sm-line-height: 1.125rem;
+  --va-button-sm-content-px: 0.75rem;
+  --va-button-sm-content-py: 0.25rem;
+  --va-button-sm-size: 2rem;
+  --va-button-sm-icons-spacing: 0.375rem;
+  --va-alert-border-radius: var(--ease-radius-md);
+  --va-alert-padding-x: 1rem;
+  --va-alert-padding-y: 0.75rem;
+  --va-alert-box-shadow: none;
+  --va-chip-border-radius: var(--ease-radius-pill);
+  --va-data-table-cell-padding: 1rem;
+  --va-data-table-thead-font-size: 0.75rem;
+  --va-data-table-thead-font-weight: 500;
+  --va-data-table-thead-letter-spacing: 0;
+  --va-data-table-header-background: transparent;
+  --va-data-table-thead-border: 1px solid var(--ease-line);
+  --va-data-table-striped-tr-background-color: transparent;
+  --va-data-table-grid-tr-border: 1px solid var(--ease-line);
+  --va-modal-padding-top: 2.5rem;
+  --va-modal-padding-right: 2.5rem;
+  --va-modal-padding-bottom: 2.5rem;
+  --va-modal-padding-left: 2.5rem;
+  --va-modal-dialog-border-radius: var(--ease-radius-xl);
+  --va-modal-dialog-box-shadow: var(--ease-modal-shadow);
+  --va-modal-overlay-color: var(--ease-modal-overlay);
+  --va-modal-overlay-opacity: 1;
+  --va-modal-transform-transition: 0.24s ease;
+  --va-modal-opacity-transition: 0.18s ease;
+}
+
+html[data-theme="dark"] {
+  color-scheme: dark;
+
+  --ease-accent: #f9c828;
+  --ease-accent-hover: #ffd84a;
+  --ease-accent-soft: rgba(249, 200, 40, 0.14);
+  --ease-accent-ink: #ffd95a;
+  --ease-coral: #ff8e7e;
+  --ease-coral-soft: rgba(255, 142, 126, 0.14);
+  --ease-coral-ink: #ffb0a4;
+
+  --ease-primary: #f9c828;
+  --ease-primary-strong: #ffd84a;
+  --ease-primary-soft: rgba(249, 200, 40, 0.12);
+  --ease-primary-ring: rgba(249, 200, 40, 0.3);
+  --ease-brand-bg: #f9c828;
+  --ease-brand-ink: #1c1a16;
+  --ease-nav-active-bg: #f9c828;
+  --ease-nav-active-ink: #1c1a16;
+
+  --ease-action-bg: #f9c828;
+  --ease-action-bg-hover: #ffd84a;
+  --ease-action-ink: #1c1a16;
+
+  --ease-bg: #16130e;
+  --ease-surface: #211d16;
+  --ease-surface-alt: #2a251c;
+  --ease-surface-strong: #332d22;
+  --ease-hover: rgba(255, 255, 255, 0.05);
+  --ease-table-row-hover: rgba(255, 255, 255, 0.05);
+  --ease-ink: #f5f0e5;
+  --ease-ink-soft: #d9d2c3;
+  --ease-muted: #a19a8b;
+  --ease-line: #373126;
+  --ease-line-strong: #4a4334;
+
+  --ease-success: #7bcb98;
+  --ease-success-ink: #9ddcb4;
+  --ease-success-soft: rgba(123, 203, 152, 0.13);
+  --ease-success-line: rgba(123, 203, 152, 0.26);
+  --ease-warning: #f5c84a;
+  --ease-warning-ink: #ffda7a;
+  --ease-warning-soft: rgba(245, 200, 74, 0.13);
+  --ease-warning-line: rgba(245, 200, 74, 0.26);
+  --ease-danger: #ff8e7e;
+  --ease-danger-ink: #ffb0a4;
+  --ease-danger-soft: rgba(255, 142, 126, 0.13);
+  --ease-danger-line: rgba(255, 142, 126, 0.26);
+  --ease-info: #a7b6c9;
+  --ease-info-ink: #c3d0df;
+  --ease-info-soft: rgba(167, 182, 201, 0.13);
+  --ease-info-line: rgba(167, 182, 201, 0.26);
+
+  --ease-code-bg: #100e0a;
+  --ease-code-ink: #e8e1d2;
+
+  --ease-dark-card: #100e0a;
+  --ease-dark-ink: #f8f4ea;
+  --ease-dark-muted: #9c9587;
+  --ease-dark-line: rgba(255, 255, 255, 0.09);
+
+  --ease-navbar-bg: rgba(22, 19, 14, 0.82);
+  --ease-backdrop: rgba(0, 0, 0, 0.6);
+  --ease-shadow: 0 4px 20px rgba(0, 0, 0, 0.28);
+  --ease-shadow-hover: 0 12px 32px rgba(0, 0, 0, 0.42);
+  /* Surfaces sit lighter than the panels here, otherwise the pill vanishes. */
+  --ease-btn-bg: var(--ease-surface-alt);
+  --ease-btn-bg-hover: var(--ease-surface-strong);
+  --ease-shadow-card: 0 2px 10px rgba(0, 0, 0, 0.24),
+    0 18px 40px -24px rgba(0, 0, 0, 0.6);
+  --ease-popover-shadow: 0 30px 76px -26px rgba(0, 0, 0, 0.85);
+  --ease-modal-shadow: 0 28px 70px rgba(0, 0, 0, 0.55);
+  --ease-modal-overlay: rgba(22, 19, 14, 0.78);
+  --ease-modal-field-bg: #2a251c;
+  --ease-modal-field-bg-focus: #332d22;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  min-height: 100%;
+  margin: 0;
+}
+
+html {
+  scroll-behavior: smooth;
+}
+
+body {
+  background: var(--ease-bg);
+  color: var(--ease-ink);
+  font-family: var(--ease-font);
+  font-size: 14px;
+  line-height: 1.6;
+  letter-spacing: 0;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+  transition: background-color 0.18s ease, color 0.18s ease;
+}
+
+::selection {
+  background: rgba(249, 200, 40, 0.42);
+  color: var(--ease-ink);
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--ease-line-strong) transparent;
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--ease-line-strong);
+  border: 2px solid transparent;
+  border-radius: var(--ease-radius-pill);
+  background-clip: content-box;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+a {
+  color: inherit;
+  text-decoration: none;
+}
+
+button,
+input,
+textarea,
+select {
+  font-family: inherit;
+}
+
+/* ---------- shell ---------- */
+
+.ease-shell {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+}
+
+.ease-navbar-wrap {
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  height: var(--ease-navbar-height);
+  background: var(--ease-navbar-bg);
+  -webkit-backdrop-filter: saturate(1.25) blur(14px);
+  backdrop-filter: saturate(1.25) blur(14px);
+}
+
+.ease-navbar {
+  height: 100%;
+  padding: 0 24px;
+  /* Vuestic paints .va-navbar with var(--va-primary); outrank it so the
+     frosted wrapper's themed background is what actually shows. */
+  background: transparent;
+  --va-navbar-height: var(--ease-navbar-height);
+}
+
+/* VaNavbar writes its resolved theme color as an inline background, so the
+   frosted wrapper is only visible when this outranks inline styles. */
+.ease-navbar.va-navbar {
+  background: transparent !important;
+}
+
+.nav-icon-btn {
+  width: 36px;
+  height: 36px;
+  border-radius: var(--ease-radius-sm) !important;
+  background: var(--ease-btn-bg) !important;
+  color: var(--ease-ink-soft) !important;
+  transition: background-color 0.18s ease, color 0.18s ease,
+    border-color 0.18s ease;
+}
+
+.nav-icon-btn:hover {
+  background: var(--ease-surface) !important;
+  color: var(--ease-ink) !important;
+}
+
+/* Fixed-size square rail: the shared pill padding must not inflate it. */
+.nav-icon-btn .va-button__content {
+  padding: 0;
+}
+
+.nav-divider {
+  width: 1px;
+  height: 16px;
+  margin: 0 8px;
+  background: var(--ease-line);
+}
+
+.ease-body {
+  flex: 1;
+  display: flex;
+  align-items: flex-start;
+  gap: 24px;
+  min-width: 0;
+  padding: 24px;
+}
+
+.ease-sidebar {
+  flex: none;
+  width: var(--ease-sidebar-width);
+  position: sticky;
+  top: calc(var(--ease-navbar-height) + 24px);
+  height: calc(100vh - var(--ease-navbar-height) - 48px);
+  display: flex;
+  flex-direction: column;
+  padding: 16px;
+  background: var(--ease-surface);
+  border-radius: var(--ease-radius-xl);
+  box-shadow: var(--ease-shadow-card);
+  overflow-y: auto;
+  overflow-x: hidden;
+  transition: width 0.24s ease, transform 0.18s ease,
+    background-color 0.18s ease;
+  z-index: 30;
+}
+
+.ease-sidebar.collapsed {
+  width: var(--ease-sidebar-collapsed);
+}
+
+.ease-sidebar__brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 0 0 16px;
+  margin-bottom: 16px;
+  border-bottom: 1px solid var(--ease-line);
+  border-radius: var(--ease-radius-md);
+  overflow: hidden;
+}
+
+.brand-mark {
+  flex: none;
+  width: 52px;
+  height: 52px;
+  border-radius: var(--ease-radius-md);
+  display: grid;
+  place-items: center;
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 1;
+  color: var(--ease-brand-ink);
+  background: var(--ease-brand-bg);
+}
+
+.brand-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  max-width: 180px;
+  line-height: 1.35;
+  overflow: hidden;
+  opacity: 1;
+  transition: opacity 0.12s ease;
+}
+
+.ease-sidebar.collapsed .brand-text {
+  max-width: 0;
+  opacity: 0;
+}
+
+.brand-text strong {
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: 0;
+  white-space: nowrap;
+}
+
+.brand-text small {
+  font-size: 12px;
+  color: var(--ease-muted);
+  white-space: nowrap;
+}
+
+.ease-sidebar__nav {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  width: 100%;
+}
+
+.ease-nav-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  padding: 8px;
+  border-radius: var(--ease-radius-md);
+  background: var(--ease-surface-alt);
+  overflow: hidden;
+}
+
+.ease-nav-group__title {
+  margin: 0;
+  padding: 0 8px 6px;
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0;
+  white-space: nowrap;
+  color: var(--ease-muted);
+  opacity: 1;
+  transition: opacity 0.12s ease, visibility 0s linear 0s;
+}
+
+/* The rail keeps the title's box so icon rows never shift vertically. */
+.ease-sidebar.collapsed .ease-nav-group__title {
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 0.12s ease, visibility 0s linear 0.12s;
+}
+
+.ease-nav-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 8px 12px;
+  border-radius: var(--ease-radius-sm);
+  color: var(--ease-ink-soft);
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 20px;
+  white-space: nowrap;
+  overflow: hidden;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.ease-nav-item:hover {
+  background: var(--ease-surface);
+  color: var(--ease-ink);
+}
+
+.ease-nav-item.active {
+  background: var(--ease-nav-active-bg);
+  color: var(--ease-nav-active-ink);
+  font-weight: 500;
+}
+
+.ease-nav-item__icon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  color: var(--ease-muted);
+  transition: color 0.12s ease;
+}
+
+.ease-nav-item:hover .ease-nav-item__icon,
+.ease-nav-item.active .ease-nav-item__icon {
+  color: inherit;
+}
+
+.ease-nav-item__label {
+  min-width: 0;
+  max-width: 180px;
+  overflow: hidden;
+  opacity: 1;
+  transition: opacity 0.12s ease;
+}
+
+/* Rail: the item box is exactly icon + padding, so the icon keeps its x. */
+.ease-sidebar.collapsed .ease-nav-item__label {
+  max-width: 0;
+  opacity: 0;
+}
+
+.ease-sidebar__foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  justify-content: flex-start;
+  width: 100%;
+  margin-top: auto;
+  padding: 16px 0 0;
+  color: var(--ease-muted);
+  font-size: 12px;
+  line-height: 1.4;
+  overflow: hidden;
+}
+
+.ease-sidebar__foot-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ease-accent);
+}
+
+.ease-sidebar__foot-label {
+  min-width: 0;
+  max-width: 180px;
+  overflow: hidden;
+  white-space: nowrap;
+  opacity: 1;
+  transition: opacity 0.12s ease;
+}
+
+.ease-sidebar.collapsed .ease-sidebar__foot-label {
+  max-width: 0;
+  opacity: 0;
+}
+
+.ease-sidebar-backdrop {
+  display: none;
+}
+
+.ease-content {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.ease-main {
+  flex: 1;
+  width: 100%;
+  max-width: 1440px;
+  margin: 0 auto;
+  padding: 0 0 48px;
+}
+
+.ease-footer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 24px 0 8px;
+  color: var(--ease-muted);
+  font-size: 12px;
+}
+
+.ease-footer::before {
+  content: "";
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ease-accent);
+}
+
+/* ---------- breadcrumbs ---------- */
+
+.ease-crumbs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 12px;
+  color: var(--ease-muted);
+}
+
+.ease-crumbs__link {
+  white-space: nowrap;
+  transition: color 0.12s ease;
+}
+
+.ease-crumbs__link:hover {
+  color: var(--ease-ink);
+}
+
+.ease-crumbs__current {
+  color: var(--ease-ink-soft);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.ease-crumbs__sep {
+  flex: none;
+  opacity: 0.55;
+}
+
+/* ---------- page primitives ---------- */
+
+.page-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 16px;
+  margin-bottom: 24px;
+  padding: 0;
+}
+
+.page-head__main {
+  min-width: 0;
+}
+
+.page-title {
+  margin: 0 0 8px;
+  font-size: 32px;
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: 0;
+}
+
+.page-sub {
+  margin: 0;
+  max-width: 76ch;
+  color: var(--ease-muted);
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 1.6;
+}
+
+.page-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.field__label {
+  display: block;
+  margin-bottom: 8px;
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0;
+  color: var(--ease-muted);
+}
+
+.block-gap {
+  margin-bottom: 16px;
+}
+
+.block-gap-sm {
+  margin-bottom: 8px;
+}
+
+.panel {
+  background: var(--ease-surface);
+  border-radius: var(--ease-radius-xl);
+  padding: 24px;
+  margin-bottom: 16px;
+  box-shadow: var(--ease-shadow-card);
+}
+
+.panel-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 16px;
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: 0;
+  color: var(--ease-ink);
+}
+
+.panel-title::before {
+  content: "";
+  flex: none;
+  width: 4px;
+  height: 0.95em;
+  border-radius: 2px;
+  background: var(--ease-accent);
+}
+
+.stat-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 16px;
+  margin-bottom: 24px;
+}
+
+.stat {
+  padding: 16px 20px;
+  border-radius: var(--ease-radius-lg);
+  background: var(--ease-surface);
+  box-shadow: var(--ease-shadow-card);
+  transition: box-shadow 0.18s ease;
+}
+
+.stat:hover {
+  box-shadow: var(--ease-shadow-hover);
+}
+
+.stat .label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--ease-muted);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0;
+}
+
+.stat .value {
+  margin-top: 8px;
+  font-size: 32px;
+  font-weight: 600;
+  line-height: 1.15;
+  letter-spacing: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.eyebrow {
+  display: block;
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0;
+  color: var(--ease-muted);
+}
+
+.mono {
+  font-family: "JetBrains Mono", "SFMono-Regular", "Cascadia Code", Consolas,
+    "Liberation Mono", monospace;
+  font-size: 12px;
+  letter-spacing: 0;
+  font-variant-ligatures: none;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------- tables & editors ---------- */
+
+.table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  border-radius: var(--ease-radius-md);
+}
+
+.table-wrap::-webkit-scrollbar {
+  height: 6px;
+}
+
+.table-wrap::-webkit-scrollbar-thumb {
+  border-width: 1px;
+}
+
+.table-wrap .va-data-table__table {
+  min-width: 560px;
+}
+
+/* With no rows there is nothing to scroll: let the empty state fit the card. */
+.table-wrap .va-data-table__table:has(.va-data-table__table-td.no-data) {
+  min-width: 0;
+}
+
+.ease-table {
+  font-size: 14px;
+}
+
+/* Vuestic forces nowrap on the whole table, so long paths blow the table past
+   its container. A fixed layout honours each column's width and lets the cell
+   content wrap inside it instead. */
+.ease-table .va-data-table__table {
+  table-layout: fixed;
+  white-space: normal;
+}
+
+.ease-table .va-data-table__table thead th {
+  padding: 12px 16px;
+  color: var(--ease-muted);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0;
+  vertical-align: middle;
+}
+
+.ease-table .va-data-table__table tbody td {
+  padding: 16px;
+  color: var(--ease-ink-soft);
+  vertical-align: middle;
+  overflow-wrap: anywhere;
+  border-bottom: 1px solid var(--ease-line);
+}
+
+.ease-table .va-data-table__table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+/* Row hover mirrors the reference table: a soft #f9f9f9 wash fading in over
+   0.2s. VaDataTable paints its own hover as a dark 20%-black overlay via
+   td::after, so switch that overlay off and animate the cell background. */
+.ease-table .va-data-table__table tbody td {
+  transition: background-color 0.18s ease;
+}
+
+/* Match Vuestic's own selector depth so these win without !important. */
+.ease-table .va-data-table__table.hoverable .va-data-table__table-tbody .va-data-table__table-tr:hover td,
+.ease-table .va-data-table__table.selectable .va-data-table__table-tbody .va-data-table__table-tr:hover td {
+  background-color: var(--ease-table-row-hover);
+}
+
+.ease-table .va-data-table__table.hoverable .va-data-table__table-tbody .va-data-table__table-tr:hover td::after,
+.ease-table .va-data-table__table.selectable .va-data-table__table-tbody .va-data-table__table-tr:hover td::after {
+  display: none;
+}
+
+/* Square icon actions: hairline border on the table surface. */
+.ease-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 1px solid var(--ease-line);
+  border-radius: var(--ease-radius-sm);
+  background: var(--ease-btn-bg);
+  color: var(--ease-ink-soft);
+  cursor: pointer;
+  transition: background-color 0.18s ease, color 0.18s ease,
+    border-color 0.18s ease;
+}
+
+.ease-icon-btn:hover {
+  background: var(--ease-btn-bg-hover);
+  border-color: var(--ease-line-strong);
+  color: var(--ease-ink);
+}
+
+.ease-icon-btn:focus-visible {
+  outline: 2px solid var(--ease-primary-ring);
+  outline-offset: 2px;
+}
+
+.ease-textarea {
+  width: 100%;
+  padding: 12px 16px;
+  border: 1px solid var(--ease-line);
+  border-radius: var(--ease-radius-md);
+  background: var(--ease-surface-alt);
+  color: var(--ease-ink);
+  font-family: "JetBrains Mono", "SFMono-Regular", "Cascadia Code", Consolas,
+    "Liberation Mono", monospace;
+  font-size: 12px;
+  line-height: 1.65;
+  resize: vertical;
+  transition: border-color 0.18s ease, box-shadow 0.18s ease;
+}
+
+.ease-textarea:focus {
+  outline: none;
+  border-color: var(--ease-accent);
+  box-shadow: 0 0 0 3px var(--ease-primary-ring);
+}
+
+.search-row .va-input-wrapper {
+  border-radius: var(--ease-radius-sm) !important;
+  padding-left: 8px;
+}
+
+.muted {
+  color: var(--ease-muted);
+}
+
+.diff-block {
+  margin: 0;
+  padding: 16px;
+  background: var(--ease-code-bg);
+  color: var(--ease-code-ink);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: var(--ease-radius-md);
+  overflow-x: auto;
+  font-family: "JetBrains Mono", "SFMono-Regular", "Cascadia Code", Consolas,
+    "Liberation Mono", monospace;
+  font-size: 12px;
+  line-height: 1.65;
+  white-space: pre;
+}
+
+.event-list {
+  display: flex;
+  flex-direction: column;
+  max-height: 380px;
+  overflow-y: auto;
+  border: 1px solid var(--ease-line);
+  border-radius: var(--ease-radius-md);
+  background: var(--ease-surface-alt);
+}
+
+.event-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--ease-line);
+  font-size: 12px;
+  transition: background-color 0.12s ease;
+}
+
+.event-row:last-child {
+  border-bottom: 0;
+}
+
+.event-row:hover {
+  background: var(--ease-surface);
+}
+
+.event-row .seq {
+  min-width: 30px;
+  color: var(--ease-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Dark feature panel — echoes the reference's dark calendar card. */
+.panel--dark {
+  background: var(--ease-dark-card);
+  color: var(--ease-dark-ink);
+  box-shadow: 0 18px 44px -30px rgba(0, 0, 0, 0.8);
+}
+
+.panel--dark .panel-title {
+  color: var(--ease-dark-ink);
+}
+
+.panel--dark .event-list {
+  background: transparent;
+  border-color: var(--ease-dark-line);
+}
+
+.panel--dark .event-row {
+  border-color: var(--ease-dark-line);
+  color: var(--ease-dark-ink);
+}
+
+.panel--dark .event-row:hover {
+  background: rgba(255, 255, 255, 0.045);
+}
+
+.panel--dark .event-row .seq {
+  color: var(--ease-dark-muted);
+}
+
+.panel--dark .empty-box {
+  color: var(--ease-dark-muted);
+}
+
+.panel--dark .status-chip {
+  color: var(--ease-dark-muted) !important;
+  background: rgba(255, 255, 255, 0.07) !important;
+}
+
+.panel--dark .status-chip--success {
+  color: #9ddcb4 !important;
+  background: rgba(123, 203, 152, 0.14) !important;
+}
+
+.panel--dark .status-chip--warning {
+  color: #ffda7a !important;
+  background: rgba(245, 200, 74, 0.14) !important;
+}
+
+.panel--dark .status-chip--danger {
+  color: #ffb0a4 !important;
+  background: rgba(255, 142, 126, 0.14) !important;
+}
+
+.panel--dark .status-chip--info {
+  color: #c3d0df !important;
+  background: rgba(167, 182, 201, 0.14) !important;
+}
+
+.suggestion-card {
+  background: var(--ease-surface);
+  border-radius: var(--ease-radius-xl);
+  padding: 24px;
+  margin-bottom: 16px;
+  box-shadow: var(--ease-shadow-card);
+}
+
+.suggestion-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.suggestion-title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: 0;
+}
+
+.suggestion-rationale {
+  margin: 0 0 16px;
+  color: var(--ease-muted);
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 1.6;
+}
+
+.guidance-list {
+  margin: 0;
+  padding-left: 16px;
+  font-size: 14px;
+  line-height: 1.7;
+}
+
+.guidance-list li::marker {
+  color: var(--ease-accent);
+}
+
+.empty-box {
+  padding: 48px 24px;
+  text-align: center;
+  color: var(--ease-muted);
+}
+
+.clickable {
+  cursor: pointer;
+}
+
+.clickable:hover {
+  color: var(--ease-primary-strong);
+}
+
+.chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* ---------- buttons ---------- */
+
+.va-button {
+  border-radius: var(--ease-radius-sm) !important;
+  transition: background-color 0.18s ease, color 0.18s ease,
+    border-color 0.18s ease;
+}
+
+/* Default-slot icons are plain <svg>; the text node becomes a flex item,
+   so a column gap spaces icon+label without nudging icon-only buttons. */
+.va-button__content {
+  column-gap: 8px;
+}
+
+.va-button:focus-visible {
+  outline: 3px solid var(--ease-primary-ring);
+  outline-offset: 2px;
+}
+
+/* Primary: solid ink button. Contrast carries the hierarchy; no drop shadow. */
+.va-button.ease-btn-primary {
+  --va-background-color: var(--ease-action-bg) !important;
+  --va-background-color-opacity: 1 !important;
+  --va-background-mask-color: transparent !important;
+  --va-background-mask-opacity: 0 !important;
+  color: var(--ease-action-ink) !important;
+  font-weight: 500;
+}
+
+.va-button.ease-btn-primary:hover {
+  --va-background-color: var(--ease-action-bg-hover) !important;
+}
+
+/* Secondary: surface button with a hairline border. */
+.va-button.ease-btn-outline {
+  --va-background-color: var(--ease-btn-bg) !important;
+  --va-background-color-opacity: 1 !important;
+  --va-background-mask-color: transparent !important;
+  --va-background-mask-opacity: 0 !important;
+  border: 1px solid var(--ease-line) !important;
+  color: var(--ease-ink-soft) !important;
+}
+
+.va-button.ease-btn-outline:hover {
+  --va-background-color: var(--ease-btn-bg-hover) !important;
+  border-color: var(--ease-line-strong) !important;
+  color: var(--ease-ink) !important;
+}
+
+.va-button.ease-btn-outline.ease-btn-danger {
+  border-color: var(--ease-danger-line) !important;
+  color: var(--ease-danger-ink) !important;
+}
+
+.va-button.ease-btn-outline.ease-btn-danger:hover {
+  --va-background-color: var(--ease-danger-soft) !important;
+  border-color: var(--ease-danger-line) !important;
+  color: var(--ease-danger-ink) !important;
+}
+
+/* Tertiary: borderless row actions, quiet until hovered. */
+.va-button.ease-btn-text {
+  --va-background-color: transparent !important;
+  --va-background-color-opacity: 0 !important;
+  --va-background-mask-color: transparent !important;
+  --va-background-mask-opacity: 0 !important;
+  border: 0 !important;
+  color: var(--ease-muted) !important;
+  padding-inline: 8px;
+}
+
+.va-button.ease-btn-text:hover {
+  --va-background-color: var(--ease-surface-alt) !important;
+  --va-background-color-opacity: 1 !important;
+  color: var(--ease-ink) !important;
+}
+
+.va-button.ease-btn-text.ease-btn-danger {
+  color: var(--ease-danger-ink) !important;
+}
+
+.va-button.ease-btn-text.ease-btn-danger:hover {
+  --va-background-color: var(--ease-danger-soft) !important;
+  --va-background-color-opacity: 1 !important;
+}
+
+.va-button[aria-disabled="true"] {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* ---------- selects ---------- */
+
+.va-select {
+  --va-input-wrapper-border-radius: var(--ease-radius-sm);
+}
+
+.va-select .va-input-wrapper__field {
+  transition: box-shadow 0.18s ease, border-color 0.18s ease;
+}
+
+.va-select[aria-expanded="true"] .va-input-wrapper__field {
+  box-shadow: 0 0 0 3px var(--ease-primary-ring);
+}
+
+.va-select .va-select-content__option,
+.va-select .va-select-content__placeholder {
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.va-select .va-select-content__placeholder {
+  color: var(--ease-muted);
+}
+
+/* Vuestic swaps the toggle icon between chevron-down (closed) and chevron-up
+   (open) instantly, so an extra rotation would cancel the swap. Hide the SVG
+   glyph (keeping it as the keyboard/click target) and draw an animatable
+   chevron on the append-inner instead. */
+.va-select .va-input-wrapper__append-inner {
+  position: relative;
+}
+
+.va-select .va-select__toggle-icon {
+  stroke: transparent;
+}
+
+.va-select .va-input-wrapper__append-inner::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 8px;
+  height: 8px;
+  margin: auto;
+  border-right: 1.8px solid var(--ease-muted);
+  border-bottom: 1.8px solid var(--ease-muted);
+  border-radius: 1px;
+  transform: translateY(-2px) rotate(45deg);
+  transition: transform 0.18s ease, border-color 0.18s ease;
+  pointer-events: none;
+}
+
+.va-select[aria-expanded="true"] .va-input-wrapper__append-inner::after {
+  border-color: var(--ease-ink);
+  transform: translateY(2px) rotate(225deg);
+}
+
+.va-select-dropdown__content {
+  /* VaSelect positions the dropdown 1px below the anchor. */
+  margin-top: 8px;
+  padding: 12px !important;
+  border: none;
+  border-radius: var(--ease-radius-md) !important;
+  background: var(--ease-surface) !important;
+  box-shadow: 0 12px 40px rgba(36, 31, 22, 0.08) !important;
+  /* VaDropdown teleports the menu to <body> with a small inline z-index
+     (usually 2), which lands behind the 1000-z modal overlay. Lift it just
+     above the modal but below toasts (1100). */
+  z-index: calc(var(--va-z-index-teleport-overlay, 9) + 1) !important;
+  animation: ease-select-open 0.18s ease;
+}
+
+.va-select-dropdown__options-wrapper {
+  background: transparent !important;
+}
+
+.va-select-option-list {
+  gap: 0;
+}
+
+.va-select-option {
+  padding: 12px 16px !important;
+  border-radius: var(--ease-radius-sm);
+  color: var(--ease-ink);
+  font-size: 14px;
+  line-height: 1.35;
+  transition: background-color 0.18s ease;
+}
+
+.va-select-option:hover {
+  background-color: var(--ease-surface-alt) !important;
+}
+
+/* Vuestic paints the current option with an inline 20% dark overlay. Soften it
+   to the same warm hover tone used for pointer hover. */
+.va-select-option[style*="background-color: rgba"] {
+  background-color: var(--ease-surface-alt) !important;
+}
+
+.va-select-option--selected {
+  color: var(--ease-ink) !important;
+  font-weight: 600;
+}
+
+.va-select-option__selected-icon {
+  display: none !important;
+}
+
+.va-select-option--selected::after {
+  content: "";
+  flex: none;
+  width: 6px;
+  height: 6px;
+  margin-left: auto;
+  border-radius: 50%;
+  background: var(--ease-accent);
+}
+
+@keyframes ease-select-open {
+  /* Floating UI positions the menu with an inline transform: translate(x, y).
+     Animating `transform` here would override it and briefly park the menu at
+     the top-left corner, so slide with the independent `translate` property. */
+  from {
+    opacity: 0;
+    translate: 0 -10px;
+  }
+  to {
+    opacity: 1;
+    translate: 0 0;
+  }
+}
+
+/* ---------- alerts ---------- */
+
+.va-alert {
+  background-color: var(--ease-surface-alt) !important;
+  border: 1px solid var(--ease-line);
+  border-radius: var(--ease-radius-md) !important;
+  box-shadow: none !important;
+}
+
+/* ---------- toasts ---------- */
+
+.va-toast {
+  border-radius: var(--ease-radius-md) !important;
+  box-shadow: var(--ease-popover-shadow) !important;
+  font-family: var(--ease-font);
+  font-size: 14px;
+}
+
+/* ---------- overlay ---------- */
+
+/* VaModal teleports to <body>; keep it above the sticky navbar/sidebar. */
+.va-modal {
+  z-index: 1000 !important;
+}
+
+/* Warm frosted scrim instead of a flat black wash. */
+.va-modal__overlay {
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+}
+
+.va-modal__dialog,
+.va-modal__inner {
+  border-radius: var(--ease-radius-xl) !important;
+}
+
+/* Reference-style close button: 36px circle that rotates on hover. */
+.va-modal .va-modal__close {
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px !important;
+  padding: 8px;
+  top: 24px;
+  right: 24px;
+  border-radius: 50%;
+  color: var(--ease-muted);
+  transition: background-color 0.18s ease, color 0.18s ease,
+    transform 0.18s ease;
+}
+
+.va-modal .va-modal__close:hover {
+  background: var(--ease-modal-field-bg);
+  color: var(--ease-ink);
+  transform: rotate(90deg);
+}
+
+.va-modal .va-modal__close:focus-visible {
+  outline: 2px solid var(--ease-line-strong);
+  outline-offset: 2px;
+}
+
+/* Vuestic defaults modal titles to 10px uppercase; match the app's headings. */
+.va-modal__title {
+  margin-bottom: 16px !important;
+  color: var(--ease-ink) !important;
+  font-size: 20px !important;
+  font-weight: 600 !important;
+  letter-spacing: 0 !important;
+  line-height: 1.3 !important;
+  text-transform: none !important;
+}
+
+/* Reference-style fields: soft filled pill with a yellow focus ring. */
+.va-modal .va-input-wrapper {
+  --va-input-wrapper-background: var(--ease-modal-field-bg);
+  --va-input-wrapper-background-opacity: 1;
+  --va-input-wrapper-border-color: transparent;
+  --va-input-wrapper-border-radius: var(--ease-radius-sm);
+  --va-input-wrapper-horizontal-padding: 20px;
+  --va-input-wrapper-min-height: 48px;
+}
+
+.va-modal .va-input-wrapper--focused {
+  --va-input-wrapper-background: var(--ease-modal-field-bg-focus);
+  --va-input-wrapper-border-color: var(--ease-accent);
+}
+
+.va-modal .va-input-wrapper--focused .va-input-wrapper__field {
+  box-shadow: 0 0 0 4px rgba(249, 200, 40, 0.18);
+}
+
+.va-modal .va-select .va-input-wrapper__field,
+.va-modal .va-select:hover .va-input-wrapper__field {
+  box-shadow: none;
+}
+
+/* Footer hierarchy: quiet text buttons next to the primary action. */
+.va-modal__footer .ease-btn-outline {
+  --va-background-color: transparent !important;
+  border-color: transparent !important;
+  background: transparent !important;
+  color: var(--ease-muted) !important;
+  box-shadow: none !important;
+}
+
+.va-modal__footer .ease-btn-outline:hover {
+  --va-background-color: var(--ease-modal-field-bg) !important;
+  border-color: transparent !important;
+  background: transparent !important;
+  color: var(--ease-ink) !important;
+  box-shadow: none !important;
+  transform: none;
+}
+
+/* Modal entry: a short 10px rise, no scale bounce. */
+.va-modal-enter-from .va-modal__dialog,
+.va-modal-leave-to .va-modal__dialog {
+  opacity: 0;
+  transform: translateY(10px);
+}
+
+.va-modal-enter-active .va-modal__dialog,
+.va-modal-leave-active .va-modal__dialog {
+  transition: opacity var(--va-modal-opacity-transition),
+    transform var(--va-modal-transform-transition);
+}
+
+/* ---------- responsive ---------- */
+
+@media (max-width: 1023px) {
+  /* Narrow screens have no room for fixed columns: let the table scroll like
+     before instead of squeezing each column to a few pixels. */
+  .ease-table .va-data-table__table {
+    table-layout: auto;
+    white-space: nowrap;
+  }
+
+  .ease-table .va-data-table__table tbody td {
+    overflow-wrap: normal;
+  }
+
+  .ease-body {
+    gap: 16px;
+    padding: 24px 16px;
+  }
+
+  .ease-main {
+    padding: 0 0 40px;
+  }
+
+  .ease-footer {
+    padding: 24px 0 8px;
+  }
+}
+
+@media (max-width: 639px) {
+  .va-modal {
+    --va-modal-padding-top: 1.25rem;
+    --va-modal-padding-right: 1.25rem;
+    --va-modal-padding-bottom: 1.25rem;
+    --va-modal-padding-left: 1.25rem;
+  }
+
+  .ease-navbar {
+    padding-right: 16px;
+    padding-left: 16px;
+  }
+
+  .ease-body {
+    display: block;
+    padding: 16px 16px 24px;
+  }
+
+  .ease-sidebar {
+    position: fixed;
+    top: calc(var(--ease-navbar-height) + 16px);
+    left: 16px;
+    width: min(78vw, 250px);
+    height: calc(100vh - var(--ease-navbar-height) - 32px);
+    transform: translateX(calc(-100% - 24px));
+    box-shadow: var(--ease-popover-shadow);
+    z-index: 50;
+  }
+
+  .ease-sidebar.mobile-open {
+    transform: translateX(0);
+  }
+
+  .ease-sidebar-backdrop {
+    display: block;
+    position: fixed;
+    inset: var(--ease-navbar-height) 0 0 0;
+    z-index: 45;
+    background: var(--ease-backdrop);
+  }
+
+  .ease-main {
+    padding: 0 0 32px;
+  }
+
+  .ease-content {
+    width: 100%;
+  }
+
+  .nav-divider {
+    margin: 0 8px;
+  }
+
+  .page-head {
+    gap: 12px;
+    margin-bottom: 24px;
+  }
+
+  .page-title {
+    font-size: 28px;
+  }
+
+  .panel,
+  .suggestion-card {
+    padding: 16px;
+    border-radius: var(--ease-radius-lg);
+  }
+
+  .stat-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+  }
+
+  .stat {
+    padding: 16px;
+    border-radius: var(--ease-radius-md);
+  }
+
+  .stat .value {
+    font-size: 24px;
+  }
+
+  .stat-grid > .stat:last-child:nth-child(odd) {
+    grid-column: span 2;
+  }
+
+  .ease-footer {
+    padding: 24px 0 8px;
+  }
+
+  /* Column widths would force an empty table to scroll; drop the header so the empty state fits. */
+  .table-wrap .va-data-table__table:has(.va-data-table__table-td.no-data) thead {
+    display: none;
+  }
+
+  .ease-table .va-data-table__table thead th,
+  .ease-table .va-data-table__table tbody td {
+    padding: 12px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

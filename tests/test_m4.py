@@ -1,0 +1,418 @@
+from __future__ import annotations
+
+import io
+import json
+import socket
+import sys
+import time
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from evolva.connectors.base import Capabilities, RunRequest, TargetAdapter, Trajectory
+from evolva.project.evidence import build_evidence_bundle
+from evolva.project.manifest import ProjectSpec
+from evolva.project.outbox import export_candidate
+from evolva.project.verifier import PromptOverlayTarget, verify_candidate
+from evolva.web.app import create_app
+from evolva.web.mcp_server import ClinicMCPServer, serve_stdio
+from evolva.web.service import experience_ablation
+from evolva.web.store import Store
+from evolva.web.worker import RunWorker
+
+SERVER_SCRIPT = """
+import json, os
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"ok")
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        body = json.loads(self.rfile.read(length))
+        messages = body["messages"]
+        system = [m["content"] for m in messages if m.get("role") == "system"]
+        payload = {
+            "model": "echo",
+            "choices": [{"message": {"role": "assistant", "content": "echo:" + messages[-1]["content"]}}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+        }
+        data = json.dumps(payload).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *args):
+        return
+
+
+HTTPServer(("127.0.0.1", int(os.environ["PORT"])), Handler).serve_forever()
+"""
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def _project(tmp_path: Path) -> ProjectSpec:
+    (tmp_path / "server.py").write_text(SERVER_SCRIPT, encoding="utf-8")
+    (tmp_path / "prompts").mkdir(exist_ok=True)
+    (tmp_path / "prompts" / "system.md").write_text("You are a demo agent.\n", encoding="utf-8")
+    manifest = tmp_path / "project.yaml"
+    manifest.write_text(
+        "\n".join(
+            [
+                "id: m4-demo",
+                "name: M4 Demo",
+                f"root: {tmp_path}",
+                "targets:",
+                "  managed:",
+                "    type: process_http",
+                "    command: ['%s', 'server.py']" % sys.executable,
+                "    health_path: /health",
+                f"    port: {_free_port()}",
+                "    startup_timeout_s: 30",
+                "surfaces:",
+                "  prompt:",
+                "    - prompts/*.md",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    return ProjectSpec.from_file(manifest)
+
+
+def _report() -> dict:
+    return {
+        "version": 1,
+        "name": "tasks",
+        "target": {"kind": "process_http", "lifecycle": "managed", "protocol": "openai_chat", "version": "", "caps": ["run"]},
+        "target_name": "managed",
+        "summary": {"total": 2, "passed": 1, "failed": 1, "skipped": 1},
+        "tasks": {
+            "t1": {
+                "passed": False,
+                "score": 0.0,
+                "skipped": False,
+                "duration_ms": 10,
+                "metrics": {},
+                "score_report": {
+                    "checks": [
+                        {"name": "contains:must-include", "passed": False, "dimension": "correctness", "expected": "must-include"}
+                    ]
+                },
+            },
+            "t2": {"passed": True, "score": 1.0, "skipped": False, "duration_ms": 10, "score_report": {"checks": []}},
+            "t3": {"passed": False, "score": 0.0, "skipped": True, "skip_reason": "target has no trace capability", "score_report": {"checks": []}},
+        },
+    }
+
+
+def _candidate() -> dict:
+    return {
+        "id": "cand_test123",
+        "title": "补齐失败任务的应答内容",
+        "category": "prompt",
+        "rationale": "1 条断言未通过",
+        "confidence": 0.68,
+        "risk": "low",
+        "evidence": [{"task": "t1", "check": "contains:must-include", "expected": "must-include"}],
+        "guidance": "- 回复必须显式包含：`must-include`",
+        "files": [{"path": "prompts/system.md", "diff": "--- a/prompts/system.md\n+++ b/prompts/system.md\n+must-include\n"}],
+        "writes_back": False,
+    }
+
+
+def test_evidence_bundle_normalizes_report():
+    bundle = build_evidence_bundle(_report(), run_id="run_1", project_id="m4-demo")
+    assert [item.task_id for item in bundle.failed_tasks()] == ["t1"]
+    assert [item.task_id for item in bundle.skipped_tasks()] == ["t3"]
+    assert [item.task_id for item in bundle.passed_tasks()] == ["t2"]
+    assert {item.category for item in bundle.items} == {"correctness", "capability"}
+    dream = bundle.dream_evidence()
+    assert set(dream[0]) >= {"id", "source", "category", "summary", "refs", "weight"}
+    assert bundle.to_dict()["summary"]["failed"] == 1
+
+
+class _CaptureTarget(TargetAdapter):
+    kind = "fake"
+
+    def __init__(self):
+        self.requests: list[RunRequest] = []
+
+    def capabilities(self) -> Capabilities:
+        return Capabilities()
+
+    def run(self, request: RunRequest) -> Trajectory:
+        self.requests.append(request)
+        return Trajectory(answer="ok")
+
+
+def test_prompt_overlay_injects_system_message_once():
+    inner = _CaptureTarget()
+    target = PromptOverlayTarget(inner, "always answer in JSON")
+    target.run(RunRequest(task_id="t1", messages=[{"role": "user", "content": "hi"}]))
+    target.run(RunRequest(task_id="t2", messages=[{"role": "system", "content": "base"}, {"role": "user", "content": "hi"}]))
+    first = inner.requests[0].messages
+    second = inner.requests[1].messages
+    assert first[0]["role"] == "system" and "always answer in JSON" in first[0]["content"]
+    assert second[0]["role"] == "system" and "always answer in JSON" in second[0]["content"]
+    assert len(second) == 3
+
+
+def test_verify_candidate_shadow_reruns_without_writing(tmp_path: Path):
+    spec = _project(tmp_path)
+    original = (tmp_path / "prompts" / "system.md").read_text(encoding="utf-8")
+    result = verify_candidate(
+        _candidate(),
+        _report(),
+        spec,
+        [{"id": "t1", "input": "hi", "expected_contains": ["must-include"]}],
+        target_name="managed",
+    )
+    assert result["status"] == "verified", result
+    assert result["ok"] is True
+    assert result["tasks"][0]["task_id"] == "t1"
+    assert result["before_avg"] == 0.0 and result["after_avg"] == 0.0
+    assert "must-include" in result["overlay"]
+    assert (tmp_path / "prompts" / "system.md").read_text(encoding="utf-8") == original
+
+
+def test_export_candidate_writes_outbox_only(tmp_path: Path):
+    project_dir = tmp_path / "project"
+    project_dir.mkdir()
+    (project_dir / "prompts").mkdir()
+    (project_dir / "prompts" / "system.md").write_text("original\n", encoding="utf-8")
+    result = export_candidate(_candidate(), clinic_home=tmp_path / "home", project_id="m4-demo")
+    assert result["has_diff"] is True
+    assert result["writes_back"] is False
+    assert Path(result["diff_path"]).read_text(encoding="utf-8").startswith("--- a/prompts/system.md")
+    assert Path(result["preview_path"]).exists()
+    assert (project_dir / "prompts" / "system.md").read_text(encoding="utf-8") == "original\n"
+
+
+def test_store_candidate_lifecycle_and_experience(tmp_path: Path):
+    store = Store(tmp_path / "clinic.db")
+    store.upsert_candidates(run_id="run_1", project_id="m4-demo", candidates=[_candidate()])
+    candidate = store.get_candidate("cand_test123")
+    assert candidate["status"] == "proposed"
+    assert store.list_candidates(project_id="m4-demo")[0]["title"] == _candidate()["title"]
+
+    store.set_candidate_verification("cand_test123", {"status": "verified", "ok": True, "delta": 0.0})
+    assert store.get_candidate("cand_test123")["status"] == "verified"
+
+    store.add_experience(project_id="m4-demo", candidate=_candidate(), verification={"status": "verified"})
+    hits = store.search_experience("m4-demo", "must-include 应答内容")
+    assert hits and hits[0]["fingerprint"] == "cand_test123"
+    assert store.list_experience("m4-demo")[0]["evidence"]
+
+
+def _register(store: Store, spec: ProjectSpec) -> None:
+    project = store.add_project(
+        name=spec.name,
+        root=str(spec.root),
+        manifest_path=str(spec.manifest_path),
+        manifest={"id": spec.id, "name": spec.name, "root": str(spec.root)},
+    )
+    for name, target in spec.targets.items():
+        lifecycle = "managed" if target.type in {"process_http", "process"} else "external"
+        store.add_target(project_id=project["id"], name=name, type_=target.type, lifecycle=lifecycle, config={})
+
+
+def _tool_result(response: dict) -> dict:
+    assert "error" not in response, response
+    return json.loads(response["result"]["content"][0]["text"])
+
+
+def test_mcp_server_exposes_clinic_tools(tmp_path: Path):
+    spec = _project(tmp_path)
+    taskset = tmp_path / "tasks.jsonl"
+    taskset.write_text('{"id":"t1","input":"hi","expected_contains":["must-include"]}\n', encoding="utf-8")
+    store = Store(tmp_path / "clinic.db")
+    _register(store, spec)
+    server = ClinicMCPServer(store, RunWorker(store, tmp_path / "home"))
+
+    init = server.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
+    assert init["result"]["protocolVersion"]
+    listed = server.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"]
+    assert {item["name"] for item in listed} == {
+        "list_projects",
+        "list_tasksets",
+        "generate_taskset",
+        "run_eval",
+        "get_report",
+        "propose_candidate",
+        "verify_candidate",
+    }
+
+    projects = _tool_result(server.handle({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "list_projects", "arguments": {}}}))
+    assert projects[0]["id"] == "m4-demo"
+
+    run = _tool_result(
+        server.handle(
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "run_eval",
+                    "arguments": {"project_id": "m4-demo", "target": "managed", "taskset": str(taskset), "timeout_s": 30},
+                },
+            }
+        )
+    )
+    assert run["status"] == "finished", run
+
+    tasksets = _tool_result(
+        server.handle(
+            {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "list_tasksets", "arguments": {"project_id": "m4-demo"}}}
+        )
+    )
+    assert tasksets == [str(taskset.resolve())]
+
+    candidates = _tool_result(
+        server.handle(
+            {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "propose_candidate", "arguments": {"run_id": run["id"]}}}
+        )
+    )
+    candidate = next(item for item in candidates if item["category"] == "prompt")
+
+    verified = _tool_result(
+        server.handle(
+            {
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {"name": "verify_candidate", "arguments": {"candidate_id": candidate["id"]}},
+            }
+        )
+    )
+    assert verified["verification"]["status"] == "verified", verified
+
+    report = _tool_result(
+        server.handle({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "get_report", "arguments": {"run_id": run["id"]}}})
+    )
+    assert report["summary"]["total"] == 1
+    assert server.handle({"jsonrpc": "2.0", "id": 9, "method": "nope"})["error"]["code"] == -32601
+
+
+def test_mcp_stdio_loop_handles_initialize_and_tools(tmp_path: Path):
+    store = Store(tmp_path / "clinic.db")
+    stdin = io.StringIO(
+        "\n".join(
+            [
+                json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+                json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+                json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+                "not json",
+            ]
+        )
+        + "\n"
+    )
+    stdout = io.StringIO()
+    serve_stdio(store, RunWorker(store, tmp_path / "home"), stdin=stdin, stdout=stdout)
+    responses = [json.loads(line) for line in stdout.getvalue().splitlines()]
+    assert responses[0]["result"]["serverInfo"]["name"] == "ease"
+    assert len(responses[0]["result"]["protocolVersion"]) > 0
+    assert {item["name"] for item in responses[1]["result"]["tools"]} >= {"run_eval", "verify_candidate"}
+    assert responses[2]["error"]["code"] == -32700
+
+
+def test_experience_ablation_reports_with_and_without(tmp_path: Path):
+    spec = _project(tmp_path)
+    taskset = tmp_path / "tasks.jsonl"
+    taskset.write_text('{"id":"t1","input":"hi","expected_contains":["must-include"]}\n', encoding="utf-8")
+    store = Store(tmp_path / "clinic.db")
+    _register(store, spec)
+    server = ClinicMCPServer(store, RunWorker(store, tmp_path / "home"))
+    run = _tool_result(
+        server.handle(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "run_eval",
+                    "arguments": {"project_id": "m4-demo", "target": "managed", "taskset": str(taskset), "timeout_s": 30},
+                },
+            }
+        )
+    )
+    candidates = _tool_result(
+        server.handle(
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "propose_candidate", "arguments": {"run_id": run["id"]}}}
+        )
+    )
+    candidate = next(item for item in candidates if item["category"] == "prompt")
+    _tool_result(
+        server.handle(
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "verify_candidate", "arguments": {"candidate_id": candidate["id"]}},
+            }
+        )
+    )
+    assert store.list_experience("m4-demo")
+
+    ablation = experience_ablation(store, run["id"], max_tasks=1)
+    row = next(item for item in ablation["candidates"] if item["candidate_id"] == candidate["id"])
+    assert row["related_experience"] >= 1
+    assert set(ablation["summary"]) == {"with_experience", "without_experience", "verified_rate_delta"}
+    assert ablation["summary"]["with_experience"]["candidates"] >= 1
+
+
+def test_web_candidate_verify_export_and_experience(tmp_path: Path):
+    spec = _project(tmp_path)
+    taskset = tmp_path / "tasks.jsonl"
+    taskset.write_text('{"id":"t1","input":"hi","expected_contains":["must-include"]}\n', encoding="utf-8")
+    app = create_app(db_path=tmp_path / "clinic.db", clinic_home=tmp_path / "home")
+    client = TestClient(app)
+    client.post("/api/projects", json={"path": str(spec.manifest_path)})
+    run_id = client.post(
+        "/api/runs", json={"project_id": "m4-demo", "target": "managed", "taskset": str(taskset)}
+    ).json()["data"]["id"]
+
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        if client.get(f"/api/runs/{run_id}").json()["data"]["status"] == "finished":
+            break
+        time.sleep(0.2)
+    else:
+        raise AssertionError("run did not finish")
+
+    suggestions = client.get(f"/api/runs/{run_id}/suggestions").json()["data"]
+    candidate = next(item for item in suggestions if item["category"] == "prompt")
+    candidate_id = candidate["id"]
+
+    accepted = client.patch(f"/api/candidates/{candidate_id}", json={"status": "accepted"}).json()["data"]
+    assert accepted["status"] == "accepted"
+
+    verified = client.post(f"/api/candidates/{candidate_id}/verify").json()["data"]
+    assert verified["verification"]["status"] == "verified", verified
+    assert verified["candidate"]["status"] == "verified"
+
+    exported = client.post(f"/api/candidates/{candidate_id}/export").json()["data"]
+    assert exported["has_diff"] is True
+    assert exported["writes_back"] is False
+    assert Path(exported["diff_path"]).is_file()
+    assert client.get(f"/api/candidates/{candidate_id}").json()["data"]["status"] == "exported"
+
+    experience = client.get("/api/projects/m4-demo/experience", params={"q": "must-include"}).json()["data"]
+    assert experience
+    assert experience[0]["category"] == "prompt"
+
+    ablation = client.post(f"/api/runs/{run_id}/ablation").json()["data"]
+    assert ablation["run_id"] == run_id
+    assert ablation["candidates"]
+    assert set(ablation["summary"]) == {"with_experience", "without_experience", "verified_rate_delta"}
+    assert (tmp_path / "prompts" / "system.md").read_text(encoding="utf-8") == "You are a demo agent.\n"

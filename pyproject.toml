@@ -1,7 +1,7 @@
 [project]
 name = "evolva"
 version = "0.1.0"
-description = "A TUI-first local self-evolving agent harness with tools, memory, skills, MCP, workflow, trace, eval, and guardrails."
+description = "EASE (Evaluation-driven Agent Self-Evolution): a TUI-first local self-evolving agent harness with tools, memory, skills, MCP, workflow, trace, eval, and guardrails."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
@@ -15,9 +15,12 @@ exclude = ["assets*", "evals*", "tests*"]
 [project.optional-dependencies]
 dev = ["pytest>=8.0", "coverage[toml]>=7.0", "ruff>=0.6", "mypy>=1.8", "build>=1.0"]
 credentials = ["keyring>=25"]
+web = ["fastapi>=0.110", "uvicorn>=0.29"]
 
 [project.scripts]
 evolva = "evolva.cli:main"
+# Deprecated alias kept for backward compatibility.
+agentclinic = "evolva.cli:main"
 
 [build-system]
 requires = ["setuptools>=77"]
