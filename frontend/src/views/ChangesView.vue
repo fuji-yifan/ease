@@ -19,6 +19,7 @@ import {
   rollbackChange,
 } from "../api";
 import type { ChangeFile, ChangeRecord, VerificationTask } from "../types";
+import { formatDateTime } from "../utils/datetime";
 
 const props = defineProps<{ id: string }>();
 const route = useRoute();
@@ -114,11 +115,6 @@ function evalTone(status?: string): Tone {
   if (status === "error") return "danger";
   if (status === "cancelled" || status === "unsupported") return "secondary";
   return "warning";
-}
-
-function formatTime(value?: string | null): string {
-  if (!value) return "—";
-  return value.replace("T", " ").replace("Z", "");
 }
 
 function firstPath(change: ChangeRecord): string {
@@ -304,7 +300,7 @@ async function triggerReevaluate() {
       <div v-if="items.length" class="table-wrap">
         <VaDataTable class="ease-table" :items="items" :columns="changeColumns" hoverable>
           <template #cell(created_at)="{ rowData }">
-            <span class="mono">{{ formatTime(rowData.created_at) }}</span>
+            <span class="mono">{{ formatDateTime(rowData.created_at) }}</span>
           </template>
           <template #cell(candidate)="{ rowData }">
             <div class="cell-strong">{{ rowData.candidate_title || rowData.candidate_id }}</div>

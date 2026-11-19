@@ -5,6 +5,7 @@ import re
 import sqlite3
 import time
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +38,7 @@ CREATE TABLE IF NOT EXISTS run (
   status TEXT NOT NULL,
   report_path TEXT NOT NULL DEFAULT '',
   summary_json TEXT NOT NULL DEFAULT '{}',
+  gate_json TEXT NOT NULL DEFAULT '{}',
   error TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL,
   started_at TEXT,
@@ -100,6 +102,18 @@ CREATE TABLE IF NOT EXISTS experience (
   lesson TEXT NOT NULL,
   evidence_json TEXT NOT NULL DEFAULT '[]',
   created_at TEXT NOT NULL,
+  scope TEXT NOT NULL DEFAULT 'project',
+  kind TEXT NOT NULL DEFAULT 'lesson',
+  status TEXT NOT NULL DEFAULT 'active',
+  tags_json TEXT NOT NULL DEFAULT '[]',
+  confidence REAL NOT NULL DEFAULT 0.6,
+  source_run_id TEXT,
+  source_candidate_id TEXT,
+  source_change_id TEXT,
+  applicability TEXT NOT NULL DEFAULT '',
+  usage_count INTEGER NOT NULL DEFAULT 0,
+  success_count INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT,
   UNIQUE (project_id, fingerprint)
 );
 """
@@ -113,6 +127,53 @@ def _row(row: sqlite3.Row | None) -> dict[str, Any] | None:
     return dict(row) if row is not None else None
 
 
+_EXPERIENCE_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("scope", "TEXT NOT NULL DEFAULT 'project'"),
+    ("kind", "TEXT NOT NULL DEFAULT 'lesson'"),
+    ("status", "TEXT NOT NULL DEFAULT 'active'"),
+    ("tags_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("confidence", "REAL NOT NULL DEFAULT 0.6"),
+    ("source_run_id", "TEXT"),
+    ("source_candidate_id", "TEXT"),
+    ("source_change_id", "TEXT"),
+    ("applicability", "TEXT NOT NULL DEFAULT ''"),
+    ("usage_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("success_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("updated_at", "TEXT"),
+)
+
+_EXPERIENCE_EDITABLE = {
+    "title",
+    "lesson",
+    "category",
+    "kind",
+    "status",
+    "tags",
+    "confidence",
+    "applicability",
+    "scope",
+}
+
+
+def _migrate_run(conn: sqlite3.Connection) -> None:
+    """Add the gate snapshot column to databases created before P0 gates."""
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(run)")}
+    if "gate_json" not in existing:
+        conn.execute("ALTER TABLE run ADD COLUMN gate_json TEXT NOT NULL DEFAULT '{}'")
+
+
+def _migrate_experience(conn: sqlite3.Connection) -> None:
+    """Add experience metadata columns to databases created before P1."""
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(experience)")}
+    for name, ddl in _EXPERIENCE_COLUMNS:
+        if name not in existing:
+            conn.execute(f"ALTER TABLE experience ADD COLUMN {name} {ddl}")
+    conn.execute("UPDATE experience SET updated_at = created_at WHERE updated_at IS NULL")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS experience_project_status_idx ON experience (project_id, status)"
+    )
+
+
 class Store:
     """Small SQLite-backed state store for the clinic web layer."""
 
@@ -121,6 +182,8 @@ class Store:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as conn:
             conn.executescript(SCHEMA)
+            _migrate_run(conn)
+            _migrate_experience(conn)
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path, timeout=30)
@@ -154,14 +217,71 @@ class Store:
         return data
 
     def add_target(self, *, project_id: str, name: str, type_: str, lifecycle: str, config: dict[str, Any]) -> dict[str, Any]:
-        target_id = f"tgt_{uuid.uuid4().hex[:10]}"
+        return self.upsert_target(
+            project_id=project_id, name=name, type_=type_, lifecycle=lifecycle, config=config
+        )
+
+    def upsert_target(
+        self, *, project_id: str, name: str, type_: str, lifecycle: str, config: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Create a target or update the existing one with the same name (keeping its id)."""
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT id FROM target WHERE project_id = ? AND name = ?", (project_id, name)
+            ).fetchone()
+            if existing is not None:
+                target_id = str(existing["id"])
+                conn.execute(
+                    "UPDATE target SET type = ?, lifecycle = ?, config_json = ? WHERE id = ?",
+                    (type_, lifecycle, json.dumps(config, ensure_ascii=False), target_id),
+                )
+            else:
+                target_id = f"tgt_{uuid.uuid4().hex[:10]}"
+                conn.execute(
+                    "INSERT INTO target (id, project_id, name, type, lifecycle, config_json, status) VALUES (?, ?, ?, ?, ?, ?, 'stopped')",
+                    (target_id, project_id, name, type_, lifecycle, json.dumps(config, ensure_ascii=False)),
+                )
+            row = conn.execute("SELECT * FROM target WHERE id = ?", (target_id,)).fetchone()
+        return self._target_row(row)
+
+    def update_target(
+        self,
+        target_id: str,
+        *,
+        name: str | None = None,
+        type_: str | None = None,
+        lifecycle: str | None = None,
+        config: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        current = self.get_target(target_id)
+        if current is None:
+            return None
         with self._connect() as conn:
             conn.execute(
-                "INSERT OR REPLACE INTO target (id, project_id, name, type, lifecycle, config_json, status) VALUES (?, ?, ?, ?, ?, ?, 'stopped')",
-                (target_id, project_id, name, type_, lifecycle, json.dumps(config, ensure_ascii=False)),
+                "UPDATE target SET name = ?, type = ?, lifecycle = ?, config_json = ? WHERE id = ?",
+                (
+                    name if name is not None else current["name"],
+                    type_ if type_ is not None else current["type"],
+                    lifecycle if lifecycle is not None else current["lifecycle"],
+                    json.dumps(config if config is not None else current["config"], ensure_ascii=False),
+                    target_id,
+                ),
             )
-            row = conn.execute("SELECT * FROM target WHERE project_id = ? AND name = ?", (project_id, name)).fetchone()
-        return self._target_row(row)
+        return self.get_target(target_id)
+
+    def delete_target(self, target_id: str) -> bool:
+        with self._connect() as conn:
+            cursor = conn.execute("DELETE FROM target WHERE id = ?", (target_id,))
+        return cursor.rowcount > 0
+
+    def target_run_count(self, target_id: str) -> int:
+        with self._connect() as conn:
+            row = conn.execute("SELECT COUNT(*) AS count FROM run WHERE target_id = ?", (target_id,)).fetchone()
+        return int(row["count"])
+
+    def reset_target_statuses(self) -> None:
+        with self._connect() as conn:
+            conn.execute("UPDATE target SET status = 'stopped' WHERE lifecycle = 'managed' AND status != 'stopped'")
 
     def list_targets(self, project_id: str) -> list[dict[str, Any]]:
         with self._connect() as conn:
@@ -192,7 +312,7 @@ class Store:
         return self.get_run(run_id) or {}
 
     def update_run(self, run_id: str, **fields: Any) -> None:
-        allowed = {"status", "report_path", "summary_json", "error", "started_at", "ended_at"}
+        allowed = {"status", "report_path", "summary_json", "gate_json", "error", "started_at", "ended_at"}
         updates = {key: value for key, value in fields.items() if key in allowed}
         if not updates:
             return
@@ -213,9 +333,22 @@ class Store:
             row = conn.execute("SELECT * FROM run WHERE id = ?", (run_id,)).fetchone()
         return self._run_row(row) if row is not None else None
 
+    def reassign_run_taskset(self, *, project_id: str, old_path: str, new_path: str) -> int:
+        with self._connect() as conn:
+            cursor = conn.execute(
+                "UPDATE run SET taskset_path = ? WHERE project_id = ? AND taskset_path = ?",
+                (new_path, project_id, old_path),
+            )
+        return cursor.rowcount
+
     def _run_row(self, row: sqlite3.Row) -> dict[str, Any]:
         data = dict(row)
         data["summary"] = json.loads(data.pop("summary_json") or "{}")
+        raw_gate = data.pop("gate_json", "") or "{}"
+        try:
+            data["gate"] = json.loads(raw_gate)
+        except (TypeError, ValueError):
+            data["gate"] = {}
         return data
 
     def add_event(self, run_id: str, event_type: str, payload: dict[str, Any]) -> int:
@@ -487,20 +620,31 @@ class Store:
         project_id: str,
         candidate: dict[str, Any],
         verification: dict[str, Any] | None = None,
+        source_run_id: str | None = None,
+        source_candidate_id: str | None = None,
+        source_change_id: str | None = None,
     ) -> dict[str, Any]:
         fingerprint = str(candidate.get("id") or candidate.get("fingerprint") or "")
         lesson = str(candidate.get("guidance") or candidate.get("rationale") or "")
         evidence = candidate.get("evidence") or []
         if verification:
             evidence = list(evidence) + [{"verification": verification.get("status", "")}]
+        tags = [str(tag) for tag in candidate.get("tags") or [] if str(tag).strip()]
+        confidence = _confidence(candidate.get("confidence"))
+        now = _now()
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO experience (project_id, fingerprint, category, title, lesson, evidence_json, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO experience (
+                  project_id, fingerprint, category, title, lesson, evidence_json, created_at,
+                  kind, tags_json, confidence, source_run_id, source_candidate_id, source_change_id, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(project_id, fingerprint) DO UPDATE SET
+                  title = excluded.title,
                   lesson = excluded.lesson,
-                  evidence_json = excluded.evidence_json
+                  evidence_json = excluded.evidence_json,
+                  updated_at = excluded.updated_at
                 """,
                 (
                     project_id,
@@ -509,7 +653,14 @@ class Store:
                     str(candidate.get("title") or ""),
                     lesson,
                     json.dumps(evidence, ensure_ascii=False),
-                    _now(),
+                    now,
+                    str(candidate.get("kind") or "lesson"),
+                    json.dumps(tags, ensure_ascii=False),
+                    confidence,
+                    source_run_id or candidate.get("run_id"),
+                    source_candidate_id or candidate.get("id"),
+                    source_change_id,
+                    now,
                 ),
             )
             row = conn.execute(
@@ -518,36 +669,241 @@ class Store:
             ).fetchone()
         return self._experience_row(row)
 
-    def list_experience(self, project_id: str, *, limit: int = 50) -> list[dict[str, Any]]:
+    def create_experience(
+        self,
+        *,
+        project_id: str,
+        title: str,
+        lesson: str,
+        category: str = "prompt",
+        kind: str = "lesson",
+        status: str = "active",
+        tags: list[str] | None = None,
+        confidence: float = 0.6,
+        applicability: str = "",
+        scope: str = "project",
+    ) -> dict[str, Any]:
+        now = _now()
+        tags = [str(tag) for tag in tags or [] if str(tag).strip()]
         with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT * FROM experience WHERE project_id = ? ORDER BY created_at DESC LIMIT ?",
-                (project_id, int(limit)),
-            ).fetchall()
+            cursor = conn.execute(
+                """
+                INSERT INTO experience (
+                  project_id, fingerprint, category, title, lesson, evidence_json, created_at,
+                  scope, kind, status, tags_json, confidence, applicability, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    project_id,
+                    f"manual_{uuid.uuid4().hex[:12]}",
+                    category or "prompt",
+                    title,
+                    lesson,
+                    now,
+                    scope or "project",
+                    kind or "lesson",
+                    status or "active",
+                    json.dumps(tags, ensure_ascii=False),
+                    _confidence(confidence),
+                    applicability or "",
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM experience WHERE id = ?", (cursor.lastrowid,)).fetchone()
+        return self._experience_row(row)
+
+    def get_experience(self, experience_id: int) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM experience WHERE id = ?", (int(experience_id),)).fetchone()
+        return self._experience_row(row) if row is not None else None
+
+    def update_experience(self, experience_id: int, **fields: Any) -> dict[str, Any] | None:
+        updates = {key: value for key, value in fields.items() if key in _EXPERIENCE_EDITABLE and value is not None}
+        if not updates:
+            return self.get_experience(experience_id)
+        if "tags" in updates:
+            tags = [str(tag) for tag in updates.pop("tags") or [] if str(tag).strip()]
+            updates["tags_json"] = json.dumps(tags, ensure_ascii=False)
+        if "confidence" in updates:
+            updates["confidence"] = _confidence(updates["confidence"])
+        updates["updated_at"] = _now()
+        assignments = ", ".join(f"{key} = ?" for key in updates)
+        with self._connect() as conn:
+            conn.execute(
+                f"UPDATE experience SET {assignments} WHERE id = ?",
+                (*updates.values(), int(experience_id)),
+            )
+            row = conn.execute("SELECT * FROM experience WHERE id = ?", (int(experience_id),)).fetchone()
+        return self._experience_row(row) if row is not None else None
+
+    def delete_experience(self, experience_id: int) -> bool:
+        with self._connect() as conn:
+            cursor = conn.execute("DELETE FROM experience WHERE id = ?", (int(experience_id),))
+        return cursor.rowcount > 0
+
+    def merge_experience(self, source_id: int, target_id: int) -> dict[str, Any]:
+        source = self.get_experience(source_id)
+        target = self.get_experience(target_id)
+        if source is None:
+            raise KeyError(f"experience not found: {source_id}")
+        if target is None:
+            raise KeyError(f"experience not found: {target_id}")
+        if source["project_id"] != target["project_id"]:
+            raise ValueError("cannot merge experience across projects")
+        if source_id == target_id:
+            raise ValueError("cannot merge an experience into itself")
+        lesson = str(target["lesson"])
+        if source["lesson"] and source["lesson"] not in lesson:
+            lesson = f"{lesson}\n{source['lesson']}".strip()
+        tags = list(dict.fromkeys([*target.get("tags", []), *source.get("tags", [])]))
+        evidence = list(target.get("evidence", [])) + [
+            {"merged_from": source_id, "title": source["title"]}
+        ]
+        updated = self.update_experience(
+            target_id,
+            lesson=lesson,
+            tags=tags,
+            confidence=max(_confidence(target.get("confidence")), _confidence(source.get("confidence"))),
+        )
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE experience SET evidence_json = ? WHERE id = ?",
+                (json.dumps(evidence, ensure_ascii=False), int(target_id)),
+            )
+        self.delete_experience(source_id)
+        return self.get_experience(target_id) or updated or target
+
+    def list_experience(
+        self,
+        project_id: str | None = None,
+        *,
+        status: str | None = None,
+        kind: str | None = None,
+        tag: str | None = None,
+        scope: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM experience"
+        clauses: list[str] = []
+        params: list[Any] = []
+        if project_id:
+            if scope == "global":
+                clauses.append("scope = 'global'")
+            elif scope == "project":
+                clauses.append("project_id = ?")
+                params.append(project_id)
+            else:
+                clauses.append("(project_id = ? OR scope = 'global')")
+                params.append(project_id)
+        elif scope and scope != "all":
+            clauses.append("scope = ?")
+            params.append(scope)
+        if status and status != "all":
+            clauses.append("status = ?")
+            params.append(status)
+        if kind and kind != "all":
+            clauses.append("kind = ?")
+            params.append(kind)
+        if tag:
+            clauses.append("tags_json LIKE ?")
+            params.append(f"%{json.dumps(tag, ensure_ascii=False)}%")
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY updated_at DESC, created_at DESC LIMIT ?"
+        params.append(int(limit))
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
         return [self._experience_row(row) for row in rows]
 
-    def search_experience(self, project_id: str, query: str, *, limit: int = 5) -> list[dict[str, Any]]:
-        rows = self.list_experience(project_id, limit=200)
+    def search_experience(
+        self,
+        project_id: str | None,
+        query: str,
+        *,
+        limit: int = 5,
+        status: str | None = "active",
+        scope: str | None = None,
+    ) -> list[dict[str, Any]]:
+        rows = self.list_experience(project_id, status=status, scope=scope, limit=500)
         wanted = _tokens(query)
         if not wanted:
             return rows[:limit]
-        ranked: list[tuple[float, dict[str, Any]]] = []
+        ranked: list[tuple[float, float, dict[str, Any]]] = []
         for row in rows:
-            have = _tokens(f"{row['title']} {row['lesson']} {row['category']}")
-            overlap = len(wanted & have) / max(1, len(wanted | have))
-            if overlap > 0:
-                ranked.append((overlap, row))
+            have = _tokens(
+                f"{row['title']} {row['lesson']} {row['category']} {row['kind']} "
+                f"{' '.join(row.get('tags', []))} {row.get('applicability', '')}"
+            )
+            relevance = len(wanted & have) / max(1, len(wanted | have))
+            if relevance <= 0:
+                continue
+            score = relevance * _experience_factors(row)
+            ranked.append((score, relevance, row))
         ranked.sort(key=lambda item: item[0], reverse=True)
-        return [{**row, "similarity": round(score, 3)} for score, row in ranked[:limit]]
+        return [
+            {**row, "similarity": round(relevance, 3), "score": round(score, 4)}
+            for score, relevance, row in ranked[:limit]
+        ]
+
+    def record_experience_usage(self, ids: list[int], *, success: bool | None = None) -> int:
+        wanted = [int(item) for item in ids if item is not None]
+        if not wanted:
+            return 0
+        placeholders = ",".join("?" for _ in wanted)
+        if success is None:
+            sql = f"UPDATE experience SET usage_count = usage_count + 1 WHERE id IN ({placeholders})"
+            params: list[Any] = wanted
+        else:
+            sql = (
+                f"UPDATE experience SET usage_count = usage_count + 1, "
+                f"success_count = success_count + ? WHERE id IN ({placeholders})"
+            )
+            params = [1 if success else 0, *wanted]
+        with self._connect() as conn:
+            cursor = conn.execute(sql, params)
+        return cursor.rowcount
 
     def _experience_row(self, row: sqlite3.Row) -> dict[str, Any]:
         data = dict(row)
         data["evidence"] = json.loads(data.pop("evidence_json") or "[]")
+        data["tags"] = json.loads(data.pop("tags_json", "[]") or "[]")
+        data["confidence"] = _confidence(data.get("confidence"))
+        data.setdefault("scope", "project")
+        data.setdefault("kind", "lesson")
+        data.setdefault("status", "active")
+        data.setdefault("applicability", "")
+        data.setdefault("usage_count", 0)
+        data.setdefault("success_count", 0)
+        data["updated_at"] = data.get("updated_at") or data.get("created_at")
         return data
 
 
 def _tokens(text: str) -> set[str]:
     return set(re.findall(r"[a-z0-9_]+|[\u4e00-\u9fff]", text.lower()))
+
+
+def _confidence(value: Any) -> float:
+    try:
+        return max(0.0, min(1.0, float(value)))
+    except (TypeError, ValueError):
+        return 0.6
+
+
+def _age_days(value: Any) -> float:
+    try:
+        moment = datetime.strptime(str(value), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return 0.0
+    return max(0.0, (datetime.now(timezone.utc) - moment).total_seconds() / 86400)
+
+
+def _experience_factors(row: dict[str, Any]) -> float:
+    """Confidence × recency decay × effectiveness (success rate smoothed)."""
+    usage = max(0, int(row.get("usage_count") or 0))
+    success = max(0, int(row.get("success_count") or 0))
+    effectiveness = (success + 1) / (usage + 2)
+    return (0.5 + _confidence(row.get("confidence"))) * (0.5 ** (_age_days(row.get("updated_at")) / 90)) * effectiveness
 
 
 __all__ = ["Store", "SCHEMA"]

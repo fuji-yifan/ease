@@ -1,25 +1,32 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from "vue";
 import { useRouter } from "vue-router";
+import { useBreakpoint } from "vuestic-ui";
 
 import AppEmptyState from "../components/AppEmptyState.vue";
 import AppIcon from "../components/AppIcon.vue";
 import AppPageHeader from "../components/AppPageHeader.vue";
+import LoadErrorState from "../components/LoadErrorState.vue";
 import StatusChip from "../components/StatusChip.vue";
 import { useAppToast } from "../composables/useAppToast";
 import { addProject, detectProject, errorMessage } from "../api";
 import { useEaseStore } from "../stores/ease";
 import type { Discovery, Project } from "../types";
+import { formatDateTime } from "../utils/datetime";
 
 const store = useEaseStore();
 const router = useRouter();
 const toast = useAppToast();
+const breakpoint = useBreakpoint();
+// Below the `sm` threshold a five-column table is unusable; render cards instead.
+const narrow = computed(() => breakpoint.smDown);
 
 const dialog = ref(false);
 const path = ref("");
 const submitting = ref(false);
 const detecting = ref(false);
 const discovery = ref<Discovery | null>(null);
+const loadError = ref("");
 
 const stats = computed(() => {
   const targets = store.projects.reduce((sum, project) => sum + project.targets.length, 0);
@@ -67,13 +74,21 @@ watch(path, () => {
 onMounted(async () => {
   try {
     await store.loadProjects();
+    loadError.value = "";
   } catch (error) {
-    toast.error(errorMessage(error));
+    loadError.value = errorMessage(error);
+    toast.error(loadError.value);
   }
 });
 
-function refresh() {
-  store.loadProjects(true).catch((error) => toast.error(errorMessage(error)));
+async function refresh() {
+  try {
+    await store.loadProjects(true);
+    loadError.value = "";
+  } catch (error) {
+    loadError.value = errorMessage(error);
+    toast.error(loadError.value);
+  }
 }
 
 function openDialog() {
@@ -132,10 +147,6 @@ function onRowClick(payload: { item: Project }) {
   enter(payload.item);
 }
 
-function formatDate(value: string): string {
-  if (!value) return "-";
-  return value.replace("T", " ").replace("Z", "");
-}
 </script>
 
 <template>
@@ -163,7 +174,33 @@ function formatDate(value: string): string {
   </div>
 
   <div class="panel">
-    <div class="table-wrap">
+    <div v-if="narrow && store.projects.length" class="project-cards">
+      <button
+        v-for="project in store.projects"
+        :key="project.id"
+        type="button"
+        class="project-card"
+        @click="enter(project)"
+      >
+        <span class="project-card__head">
+          <span class="cell-strong">{{ project.name }}</span>
+          <AppIcon name="chevron-right" :size="16" />
+        </span>
+        <span class="mono muted">{{ project.id }}</span>
+        <span class="mono muted project-card__root">{{ project.root }}</span>
+        <span class="chip-row">
+          <StatusChip
+            v-for="target in project.targets"
+            :key="target.id"
+            :label="`${target.name} · ${target.lifecycle === 'managed' ? '托管启动' : '外部服务'}`"
+            :tone="target.lifecycle === 'managed' ? 'success' : 'info'"
+          />
+          <span v-if="!project.targets.length" class="muted">未声明</span>
+        </span>
+        <span class="mono muted project-card__time">{{ formatDateTime(project.created_at) }}</span>
+      </button>
+    </div>
+    <div v-else class="table-wrap">
       <VaDataTable
         class="ease-table"
         :items="store.projects"
@@ -192,7 +229,7 @@ function formatDate(value: string): string {
           </div>
         </template>
         <template #cell(created_at)="{ rowData }">
-          <span class="mono muted">{{ formatDate(rowData.created_at) }}</span>
+          <span class="mono muted">{{ formatDateTime(rowData.created_at) }}</span>
         </template>
         <template #cell(actions)="{ rowData }">
           <button
@@ -206,7 +243,15 @@ function formatDate(value: string): string {
           </button>
         </template>
         <template #no-data>
+          <LoadErrorState
+            v-if="loadError"
+            :message="loadError"
+            title="项目列表加载失败"
+            :loading="store.loading"
+            @retry="refresh"
+          />
           <AppEmptyState
+            v-else
             icon="projects"
             title="还没有接入项目"
             description="把本地 agent 项目的根目录路径告诉我，我会自动识别启动方式并生成 manifest。"
@@ -293,6 +338,45 @@ function formatDate(value: string): string {
 <style scoped>
 .cell-strong {
   font-weight: 500;
+}
+
+.project-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 4px;
+}
+
+.project-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+  padding: 14px 16px;
+  text-align: left;
+  color: inherit;
+  font: inherit;
+  background: transparent;
+  border: 1px solid var(--ease-line);
+  border-radius: var(--ease-radius-md);
+  cursor: pointer;
+  transition: background-color 0.18s ease, border-color 0.18s ease;
+}
+
+.project-card:hover {
+  background: var(--ease-table-row-hover);
+  border-color: var(--ease-line-strong);
+}
+
+.project-card__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.project-card__root {
+  word-break: break-all;
 }
 
 .chip-row {

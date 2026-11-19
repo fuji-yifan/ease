@@ -30,6 +30,7 @@ class EvalResult:
     metrics: dict[str, Any] = field(default_factory=dict)
     skipped: bool = False
     skip_reason: str = ""
+    tags: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -41,6 +42,43 @@ class EvalGateResult:
     baseline: dict[str, Any] | None = None
     messages: list[str] = field(default_factory=list)
     regressions: list[str] = field(default_factory=list)
+    pass_rate: float = 0.0
+    thresholds: dict[str, Any] = field(default_factory=dict)
+    tags: list[str] = field(default_factory=list)
+    tag_mode: str = "any"
+    baseline_path: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "pass_rate": self.pass_rate,
+            "messages": list(self.messages),
+            "regressions": list(self.regressions),
+            "thresholds": dict(self.thresholds),
+            "tags": list(self.tags),
+            "tag_mode": self.tag_mode,
+            "baseline": self.baseline_path,
+        }
+
+
+def _task_tags(task: dict[str, Any]) -> list[str]:
+    raw = task.get("tags")
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, list):
+        return []
+    return [str(item) for item in raw if str(item).strip()]
+
+
+def _filter_results_by_tags(
+    results: list[EvalResult], tags: list[str] | None, tag_mode: str
+) -> list[EvalResult]:
+    wanted = [str(tag) for tag in (tags or []) if str(tag).strip()]
+    if not wanted:
+        return results
+    if tag_mode == "all":
+        return [result for result in results if set(wanted).issubset(set(result.tags))]
+    return [result for result in results if set(wanted) & set(result.tags)]
 
 
 class EvalHarness:
@@ -196,6 +234,7 @@ class EvalHarness:
             metrics=metrics,
             skipped=skipped,
             skip_reason=skip_reason,
+            tags=_task_tags(task),
         )
         self._cleanup_task(task)
         return eval_result
@@ -240,6 +279,7 @@ class EvalHarness:
             metrics={"skipped": True, "skip_reason": reason, "task_success": False},
             skipped=True,
             skip_reason=reason,
+            tags=_task_tags(task),
         )
 
     def score(self, task: dict[str, Any], answer: str, tool_logs: list[str], *, duration_ms: int | None = None) -> dict[str, bool]:
@@ -476,6 +516,11 @@ class EvalHarness:
                     "checks": result.checks,
                     "duration_ms": result.duration_ms,
                     "score_report": result.score_report,
+                    "tags": list(result.tags),
+                    "model": result.model,
+                    "usage": dict(result.usage),
+                    "estimated_cost_usd": result.estimated_cost_usd,
+                    "metrics": dict(result.metrics),
                 }
                 for result in results
             },
@@ -491,6 +536,11 @@ class EvalHarness:
         max_p95_ms: int | None = None,
         max_cost_usd: float | None = None,
         name: str = "eval",
+        min_pass_rate: float | None = None,
+        strict: bool | None = None,
+        tags: list[str] | None = None,
+        tag_mode: str = "any",
+        risk_veto: bool = True,
     ) -> EvalGateResult:
         """Evaluate results against score thresholds and an optional baseline.
 
@@ -498,17 +548,43 @@ class EvalHarness:
         CI without an external service. Baseline files are JSON reports produced
         by :meth:`report_payload` or older reports that contain `summary` and
         `results`.
+
+        ``min_pass_rate`` switches the gate from "any failure fails" to a pass
+        rate threshold. ``strict`` forces the legacy behaviour on top of it.
         """
-        current = self.report_payload(results, name=name)
+        selected = _filter_results_by_tags(results, tags, tag_mode)
+        current = self.report_payload(selected, name=name)
         messages: list[str] = []
         regressions: list[str] = []
         baseline = self.load_baseline(baseline_path) if baseline_path else None
+        scored = int(current["summary"].get("scored", 0))
+        passed = int(current["summary"].get("passed", 0))
+        pass_rate = passed / scored if scored else 0.0
         avg_score = float(current["summary"].get("avg_score", 0.0))
+        if tags:
+            messages.append(f"tags={','.join(tags)} mode={tag_mode}")
+            if not selected:
+                regressions.append(f"no tasks matched gate tags: {','.join(tags)}")
+        if min_pass_rate is not None:
+            if scored == 0:
+                regressions.append("no scored tasks; cannot certify pass rate")
+            elif pass_rate + 1e-9 < min_pass_rate:
+                regressions.append(f"pass_rate {pass_rate:.3f} is below required {min_pass_rate:.3f}")
+            messages.append(f"min_pass_rate={min_pass_rate:.3f}")
+        effective_strict = (min_pass_rate is None) if strict is None else bool(strict)
+        failed = int(current["summary"].get("failed", 0))
+        if effective_strict and failed:
+            regressions.append(f"{failed} eval task(s) failed")
+        if risk_veto and min_pass_rate is not None:
+            vetoed = [
+                result.id
+                for result in selected
+                if not result.skipped and any(veto.get("name") for veto in (result.score_report or {}).get("vetoes", []))
+            ]
+            if vetoed:
+                regressions.append(f"risk veto triggered by: {', '.join(vetoed[:5])}")
         if min_score is not None and avg_score < min_score:
             regressions.append(f"avg_score {avg_score:.3f} is below required {min_score:.3f}")
-        failed = int(current["summary"].get("failed", 0))
-        if failed:
-            regressions.append(f"{failed} eval task(s) failed")
         p95_ms = int(current["summary"].get("p95_duration_ms", 0))
         if max_p95_ms is not None and p95_ms > max_p95_ms:
             regressions.append(f"p95 duration {p95_ms}ms exceeds {max_p95_ms}ms")
@@ -516,18 +592,37 @@ class EvalHarness:
         if max_cost_usd is not None and total_cost > max_cost_usd:
             regressions.append(f"estimated cost ${total_cost:.6f} exceeds ${max_cost_usd:.6f}")
         if baseline and no_regression:
-            regressions.extend(self.compare_reports(current, baseline))
+            regressions.extend(self.compare_reports(current, baseline, only_task_ids=set(current["tasks"])))
         if baseline_path:
             messages.append(f"baseline={baseline_path}")
         if min_score is not None:
             messages.append(f"min_score={min_score:.3f}")
+        if strict is True:
+            messages.append("strict=true")
         if no_regression:
             messages.append("no_regression=true")
         if max_p95_ms is not None:
             messages.append(f"max_p95_ms={max_p95_ms}")
         if max_cost_usd is not None:
             messages.append(f"max_cost_usd={max_cost_usd:.6f}")
-        return EvalGateResult(ok=not regressions, current=current, baseline=baseline, messages=messages, regressions=regressions)
+        return EvalGateResult(
+            ok=not regressions,
+            current=current,
+            baseline=baseline,
+            messages=messages,
+            regressions=regressions,
+            pass_rate=pass_rate,
+            thresholds={
+                "min_pass_rate": min_pass_rate,
+                "min_score": min_score,
+                "max_p95_ms": max_p95_ms,
+                "max_cost_usd": max_cost_usd,
+                "strict": effective_strict,
+            },
+            tags=list(tags or []),
+            tag_mode=tag_mode,
+            baseline_path=str(baseline_path) if baseline_path else "",
+        )
 
     def load_baseline(self, path: Path | None) -> dict[str, Any] | None:
         if path is None:
@@ -552,7 +647,13 @@ class EvalHarness:
             }
         return {"version": 1, "summary": payload.get("summary", {}), "tasks": tasks}
 
-    def compare_reports(self, current: dict[str, Any], baseline: dict[str, Any]) -> list[str]:
+    def compare_reports(
+        self,
+        current: dict[str, Any],
+        baseline: dict[str, Any],
+        *,
+        only_task_ids: set[str] | None = None,
+    ) -> list[str]:
         """Return human-readable regressions from baseline to current."""
         regressions: list[str] = []
         if baseline.get("missing"):
@@ -564,6 +665,8 @@ class EvalHarness:
         current_tasks = current.get("tasks", {})
         baseline_tasks = baseline.get("tasks", {})
         for task_id, expected in baseline_tasks.items():
+            if only_task_ids is not None and task_id not in only_task_ids:
+                continue
             actual = current_tasks.get(task_id)
             if actual is None:
                 regressions.append(f"task {task_id} missing from current run")
@@ -576,7 +679,7 @@ class EvalHarness:
                 regressions.append(f"task {task_id} score {actual_score:.3f} below baseline {expected_score:.3f}")
         base_avg = baseline.get("summary", {}).get("avg_score")
         cur_avg = current.get("summary", {}).get("avg_score")
-        if base_avg is not None and cur_avg is not None and float(cur_avg) + 1e-9 < float(base_avg):
+        if only_task_ids is None and base_avg is not None and cur_avg is not None and float(cur_avg) + 1e-9 < float(base_avg):
             regressions.append(f"avg_score {float(cur_avg):.3f} below baseline {float(base_avg):.3f}")
         return regressions
 
@@ -598,8 +701,20 @@ class EvalHarness:
         scored = [result for result in results if not result.skipped]
         skipped = len(results) - len(scored)
         summary["skipped"] = skipped
+        summary["scored"] = len(scored)
         summary["failed"] = max(0, summary["total"] - summary["passed"] - skipped)
+        summary["pass_rate"] = summary["passed"] / len(scored) if scored else 0.0
         summary["avg_score"] = (sum(result.score for result in scored) / max(1, len(scored))) if scored else 0.0
+        dimension_scores: dict[str, list[float]] = {}
+        for result in scored:
+            for name, value in (result.score_report.get("dimensions") or {}).items():
+                dimension_scores.setdefault(str(name), []).append(float(value))
+        summary["dimensions"] = {
+            name: sum(values) / len(values) for name, values in sorted(dimension_scores.items()) if values
+        }
+        summary["risk_vetoes"] = sum(
+            1 for result in scored if (result.score_report or {}).get("vetoes")
+        )
         durations = sorted(result.duration_ms for result in results)
         p95_index = max(0, min(len(durations) - 1, int(len(durations) * 0.95 + 0.999) - 1)) if durations else 0
         summary.update({
@@ -635,7 +750,8 @@ def render_gate(gate: EvalGateResult) -> str:
     summary = gate.current.get("summary", {})
     lines = [
         "Eval gate: " + ("PASS" if gate.ok else "FAIL"),
-        f"- total={summary.get('total', 0)} passed={summary.get('passed', 0)} failed={summary.get('failed', 0)} avg_score={float(summary.get('avg_score', 0.0)):.3f}",
+        f"- total={summary.get('total', 0)} passed={summary.get('passed', 0)} failed={summary.get('failed', 0)} "
+        f"pass_rate={gate.pass_rate:.3f} avg_score={float(summary.get('avg_score', 0.0)):.3f}",
     ]
     for message in gate.messages:
         lines.append(f"- {message}")

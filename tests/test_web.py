@@ -119,6 +119,10 @@ def test_web_run_end_to_end(tmp_path: Path):
     assert types[0] == "run_started"
     assert "task_done" in types
     assert types[-1] == "run_finished"
+    # The UI renders live progress from these payload fields before the report exists.
+    assert events[0]["payload"]["total"] == 2
+    task_done_payloads = [event["payload"] for event in events if event["type"] == "task_done"]
+    assert all(isinstance(payload["failed_checks"], list) for payload in task_done_payloads)
 
     suggestions = client.get(f"/api/runs/{run_id}/suggestions").json()["data"]
     assert suggestions and suggestions[0]["category"] == "observability"

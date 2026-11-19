@@ -1,11 +1,9 @@
 <script setup lang="ts">
 import { computed } from "vue";
-import { storeToRefs } from "pinia";
 import { RouterLink, useRoute } from "vue-router";
 
 import AppIcon from "./AppIcon.vue";
 import { buildNavGroups } from "../navigation";
-import { useEaseStore } from "../stores/ease";
 
 defineProps<{
   collapsed: boolean;
@@ -15,13 +13,8 @@ defineProps<{
 defineEmits<{ navigate: [] }>();
 
 const route = useRoute();
-const store = useEaseStore();
-const { lastProjectId } = storeToRefs(store);
 
-const groups = computed(() => {
-  const id = lastProjectId.value;
-  return buildNavGroups(id ? `/projects/${id}/experience` : undefined);
-});
+const groups = computed(() => buildNavGroups());
 
 const activeKey = computed(() => (route.meta.nav as string | undefined) ?? "projects");
 </script>

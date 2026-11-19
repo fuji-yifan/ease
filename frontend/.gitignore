@@ -3,3 +3,4 @@ dist/
 *.local
 build.log
 tsc.log
+dev.log

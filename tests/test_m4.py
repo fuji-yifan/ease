@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import json
 import socket
+import sqlite3
 import sys
 import time
 from pathlib import Path
@@ -213,6 +214,218 @@ def test_store_candidate_lifecycle_and_experience(tmp_path: Path):
     hits = store.search_experience("m4-demo", "must-include 应答内容")
     assert hits and hits[0]["fingerprint"] == "cand_test123"
     assert store.list_experience("m4-demo")[0]["evidence"]
+
+
+def test_store_experience_can_list_across_projects(tmp_path: Path):
+    store = Store(tmp_path / "clinic.db")
+    store.add_experience(project_id="alpha", candidate={**_candidate(), "id": "cand_alpha"})
+    store.add_experience(project_id="beta", candidate={**_candidate(), "id": "cand_beta"})
+
+    assert {row["project_id"] for row in store.list_experience()} == {"alpha", "beta"}
+    assert [row["project_id"] for row in store.list_experience("alpha")] == ["alpha"]
+    assert {row["project_id"] for row in store.search_experience(None, "应答内容")} == {"alpha", "beta"}
+
+
+def test_web_experience_aggregates_projects_and_names(tmp_path: Path):
+    db_path = tmp_path / "state.db"
+    app = create_app(db_path=db_path, clinic_home=tmp_path / "home")
+    store = Store(db_path)
+    for project_id, name in (("alpha", "Alpha Agent"), ("beta", "Beta Agent")):
+        root = tmp_path / project_id
+        root.mkdir(parents=True, exist_ok=True)
+        store.add_project(
+            name=name,
+            root=str(root),
+            manifest_path=str(root / "project.yaml"),
+            manifest={"id": project_id, "name": name, "root": str(root)},
+        )
+        store.add_experience(project_id=project_id, candidate={**_candidate(), "id": f"cand_{project_id}"})
+
+    client = TestClient(app)
+    rows = client.get("/api/experience").json()["data"]
+    assert {row["project_name"] for row in rows} == {"Alpha Agent", "Beta Agent"}
+
+    filtered = client.get("/api/experience", params={"project_id": "alpha"}).json()["data"]
+    assert [row["project_id"] for row in filtered] == ["alpha"]
+    assert filtered[0]["project_name"] == "Alpha Agent"
+
+    assert client.get("/api/experience", params={"project_id": "missing"}).status_code == 404
+
+
+def test_store_migrates_legacy_experience_table(tmp_path: Path):
+    db_path = tmp_path / "legacy.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        CREATE TABLE experience (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          project_id TEXT NOT NULL,
+          fingerprint TEXT NOT NULL,
+          category TEXT NOT NULL,
+          title TEXT NOT NULL,
+          lesson TEXT NOT NULL,
+          evidence_json TEXT NOT NULL DEFAULT '[]',
+          created_at TEXT NOT NULL,
+          UNIQUE (project_id, fingerprint)
+        );
+        INSERT INTO experience (project_id, fingerprint, category, title, lesson, created_at)
+        VALUES ('legacy', 'cand_old', 'prompt', '旧经验', '旧教训', '2026-01-01T00:00:00Z');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    store = Store(db_path)
+    row = store.list_experience("legacy")[0]
+    assert row["status"] == "active"
+    assert row["kind"] == "lesson"
+    assert row["tags"] == []
+    assert row["updated_at"] == "2026-01-01T00:00:00Z"
+
+
+def test_store_experience_lifecycle_crud_and_merge(tmp_path: Path):
+    store = Store(tmp_path / "clinic.db")
+    first = store.create_experience(
+        project_id="p1", title="A", lesson="alpha lesson", tags=["t1"], confidence=0.4
+    )
+    second = store.create_experience(project_id="p1", title="B", lesson="beta lesson", tags=["t2"])
+    assert first["status"] == "active" and first["tags"] == ["t1"]
+    assert store.get_experience(first["id"])["lesson"] == "alpha lesson"
+
+    updated = store.update_experience(first["id"], status="deprecated", lesson="alpha v2", confidence=1.7)
+    assert updated["status"] == "deprecated"
+    assert updated["confidence"] == 1.0
+    assert store.search_experience("p1", "alpha") == []
+
+    merged = store.merge_experience(second["id"], first["id"])
+    assert [row["id"] for row in store.list_experience("p1")] == [first["id"]]
+    assert "beta lesson" in merged["lesson"]
+    assert merged["tags"] == ["t1", "t2"]
+    assert merged["evidence"][-1]["merged_from"] == second["id"]
+
+    assert store.delete_experience(first["id"]) is True
+    assert store.delete_experience(first["id"]) is False
+
+
+def test_search_experience_scores_confidence_and_usage(tmp_path: Path):
+    store = Store(tmp_path / "clinic.db")
+    strong = store.create_experience(
+        project_id="p1", title="alpha lesson", lesson="always answer alpha", confidence=0.95
+    )
+    weak = store.create_experience(
+        project_id="p1", title="alpha lesson", lesson="always answer alpha", confidence=0.15
+    )
+    for _ in range(3):
+        store.record_experience_usage([strong["id"]], success=True)
+
+    hits = store.search_experience("p1", "alpha lesson")
+    assert hits[0]["id"] == strong["id"]
+    assert hits[0]["score"] > hits[1]["score"]
+    assert hits[0]["usage_count"] == 3 and hits[0]["success_count"] == 3
+
+    store.record_experience_usage([weak["id"]], success=False)
+    failed = store.get_experience(weak["id"])
+    assert failed is not None
+    assert failed["usage_count"] == 1 and failed["success_count"] == 0
+
+
+def test_global_experience_visible_in_other_projects(tmp_path: Path):
+    store = Store(tmp_path / "clinic.db")
+    local = store.create_experience(project_id="alpha", title="local", lesson="local lesson")
+    shared = store.create_experience(
+        project_id="beta", title="shared", lesson="shared lesson", scope="global"
+    )
+
+    visible = [row["id"] for row in store.list_experience("alpha")]
+    assert set(visible) == {local["id"], shared["id"]}
+    assert [row["id"] for row in store.list_experience("alpha", scope="project")] == [local["id"]]
+    assert [row["id"] for row in store.list_experience("alpha", scope="global")] == [shared["id"]]
+
+
+def test_web_experience_promote_scope_and_filter(tmp_path: Path):
+    db_path = tmp_path / "state.db"
+    app = create_app(db_path=db_path, clinic_home=tmp_path / "home")
+    store = Store(db_path)
+    for project_id in ("alpha", "beta"):
+        root = tmp_path / project_id
+        root.mkdir(parents=True, exist_ok=True)
+        store.add_project(
+            name=project_id.title(),
+            root=str(root),
+            manifest_path=str(root / "project.yaml"),
+            manifest={"id": project_id, "name": project_id.title(), "root": str(root)},
+        )
+    client = TestClient(app)
+    item = client.post(
+        "/api/experience",
+        json={"project_id": "alpha", "title": "共享经验", "lesson": "共享教训"},
+    ).json()["data"]
+
+    promoted = client.patch(f"/api/experience/{item['id']}", json={"scope": "global"})
+    assert promoted.status_code == 200
+    assert promoted.json()["data"]["scope"] == "global"
+
+    beta_rows = client.get("/api/experience", params={"project_id": "beta"}).json()["data"]
+    assert [row["id"] for row in beta_rows] == [item["id"]]
+    assert client.get("/api/experience", params={"project_id": "beta", "scope": "project"}).json()["data"] == []
+    assert client.get("/api/experience", params={"project_id": "beta", "scope": "global"}).json()["data"][0]["id"] == item["id"]
+
+    assert client.patch(f"/api/experience/{item['id']}", json={"scope": "team"}).status_code == 400
+
+
+def test_web_experience_crud_merge_and_filters(tmp_path: Path):
+    db_path = tmp_path / "state.db"
+    app = create_app(db_path=db_path, clinic_home=tmp_path / "home")
+    store = Store(db_path)
+    root = tmp_path / "alpha"
+    root.mkdir(parents=True, exist_ok=True)
+    store.add_project(
+        name="Alpha Agent",
+        root=str(root),
+        manifest_path=str(root / "project.yaml"),
+        manifest={"id": "alpha", "name": "Alpha Agent", "root": str(root)},
+    )
+    client = TestClient(app)
+
+    created = client.post(
+        "/api/experience",
+        json={
+            "project_id": "alpha",
+            "title": "手工经验",
+            "lesson": "手工教训",
+            "tags": ["manual"],
+            "confidence": 0.7,
+        },
+    )
+    assert created.status_code == 201, created.text
+    item = created.json()["data"]
+    assert item["project_name"] == "Alpha Agent"
+    assert item["status"] == "active"
+
+    patched = client.patch(
+        f"/api/experience/{item['id']}", json={"status": "deprecated", "applicability": "仅限登录场景"}
+    )
+    assert patched.status_code == 200
+    assert patched.json()["data"]["status"] == "deprecated"
+    assert patched.json()["data"]["applicability"] == "仅限登录场景"
+
+    filtered = client.get("/api/experience", params={"status": "deprecated"}).json()["data"]
+    assert [row["id"] for row in filtered] == [item["id"]]
+    assert client.get("/api/experience", params={"status": "active"}).json()["data"] == []
+
+    other = client.post(
+        "/api/experience",
+        json={"project_id": "alpha", "title": "另一条", "lesson": "另一条教训", "tags": ["manual"]},
+    ).json()["data"]
+    merged = client.post(f"/api/experience/{other['id']}/merge", json={"target_id": item["id"]})
+    assert merged.status_code == 200, merged.text
+    assert "另一条教训" in merged.json()["data"]["lesson"]
+    assert client.get("/api/experience", params={"tag": "manual"}).json()["data"][0]["id"] == item["id"]
+
+    deleted = client.delete(f"/api/experience/{item['id']}")
+    assert deleted.status_code == 200
+    assert client.delete(f"/api/experience/{item['id']}").status_code == 404
+    assert client.post("/api/experience", json={"project_id": "alpha", "title": "", "lesson": ""}).status_code == 400
 
 
 def _register(store: Store, spec: ProjectSpec) -> None:

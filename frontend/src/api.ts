@@ -1,11 +1,15 @@
 import type {
   Ablation,
   ApplyResult,
+  AttributionRun,
   ChangeRecord,
   Discovery,
   EvaluateResult,
+  ExperienceInput,
   ExperienceItem,
+  ExperiencePatch,
   ExportResult,
+  GateConfig,
   Project,
   Report,
   RollbackResult,
@@ -13,8 +17,12 @@ import type {
   RunEvent,
   Suggestion,
   SurfaceListing,
+  Target,
+  TargetHealth,
+  TargetInput,
   TasksetDeleteResult,
   TasksetDraft,
+  TasksetGate,
   TasksetListing,
   TasksetPreview,
   TasksetRenameResult,
@@ -36,32 +44,58 @@ export class ApiRequestError extends Error {
   }
 }
 
-async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const response = await fetch(`${BASE}${path}`, {
-    ...init,
-    headers: {
-      "Content-Type": "application/json",
-      ...(init.headers ?? {}),
-    },
-  });
-  const text = await response.text();
-  let body: Record<string, unknown> = {};
-  if (text) {
-    try {
-      body = JSON.parse(text) as Record<string, unknown>;
-    } catch {
-      throw new ApiRequestError(text.slice(0, 200), "INVALID_RESPONSE", response.status);
+// Read-only requests get a deadline so a wedged backend cannot leave a page
+// spinning forever. Mutating/evaluation endpoints stay unbounded on purpose:
+// write-back, verification and ablation can legitimately run for minutes.
+const READ_TIMEOUT_MS = 15000;
+
+async function request<T>(path: string, init: RequestInit = {}, timeoutMs?: number): Promise<T> {
+  let timer: number | undefined;
+  let signal = init.signal;
+  if (timeoutMs) {
+    const controller = new AbortController();
+    timer = window.setTimeout(() => controller.abort(), timeoutMs);
+    signal = controller.signal;
+  }
+  try {
+    const response = await fetch(`${BASE}${path}`, {
+      ...init,
+      signal,
+      headers: {
+        "Content-Type": "application/json",
+        ...(init.headers ?? {}),
+      },
+    });
+    const text = await response.text();
+    let body: Record<string, unknown> = {};
+    if (text) {
+      try {
+        body = JSON.parse(text) as Record<string, unknown>;
+      } catch {
+        throw new ApiRequestError(text.slice(0, 200), "INVALID_RESPONSE", response.status);
+      }
     }
+    if (!response.ok) {
+      const error = (body.error ?? {}) as { code?: string; message?: string };
+      throw new ApiRequestError(error.message ?? response.statusText, error.code ?? "HTTP_ERROR", response.status);
+    }
+    return body.data as T;
+  } catch (error) {
+    if (error instanceof DOMException && error.name === "AbortError") {
+      throw new ApiRequestError("请求超时，请稍后重试", "TIMEOUT", 0);
+    }
+    throw error;
+  } finally {
+    if (timer !== undefined) window.clearTimeout(timer);
   }
-  if (!response.ok) {
-    const error = (body.error ?? {}) as { code?: string; message?: string };
-    throw new ApiRequestError(error.message ?? response.statusText, error.code ?? "HTTP_ERROR", response.status);
-  }
-  return body.data as T;
+}
+
+function getJson<T>(path: string): Promise<T> {
+  return request<T>(path, {}, READ_TIMEOUT_MS);
 }
 
 export function listProjects(): Promise<Project[]> {
-  return request<Project[]>("/api/projects");
+  return getJson<Project[]>("/api/projects");
 }
 
 export function addProject(path: string): Promise<Project> {
@@ -73,21 +107,21 @@ export function detectProject(path: string): Promise<Discovery> {
 }
 
 export function getProject(id: string): Promise<Project> {
-  return request<Project>(`/api/projects/${encodeURIComponent(id)}`);
+  return getJson<Project>(`/api/projects/${encodeURIComponent(id)}`);
 }
 
 export function listSurfaces(id: string): Promise<SurfaceListing> {
-  return request<SurfaceListing>(`/api/projects/${encodeURIComponent(id)}/surfaces`);
+  return getJson<SurfaceListing>(`/api/projects/${encodeURIComponent(id)}/surfaces`);
 }
 
 export function getSurfaceContent(id: string, path: string): Promise<{ path: string; text: string }> {
   const query = new URLSearchParams({ path });
-  return request<{ path: string; text: string }>(`/api/projects/${encodeURIComponent(id)}/surfaces/content?${query}`);
+  return getJson<{ path: string; text: string }>(`/api/projects/${encodeURIComponent(id)}/surfaces/content?${query}`);
 }
 
 export function previewTaskset(path: string): Promise<TasksetPreview> {
   const query = new URLSearchParams({ path });
-  return request<TasksetPreview>(`/api/tasksets/preview?${query}`);
+  return getJson<TasksetPreview>(`/api/tasksets/preview?${query}`);
 }
 
 export function generateTaskset(
@@ -111,7 +145,7 @@ export function saveTaskset(
 }
 
 export function listTasksets(projectId: string): Promise<TasksetListing> {
-  return request<TasksetListing>(`/api/projects/${encodeURIComponent(projectId)}/tasksets`);
+  return getJson<TasksetListing>(`/api/projects/${encodeURIComponent(projectId)}/tasksets`);
 }
 
 export function renameTaskset(
@@ -132,12 +166,79 @@ export function deleteTaskset(projectId: string, name: string): Promise<TasksetD
   );
 }
 
+export function getTasksetGate(projectId: string, name: string): Promise<TasksetGate> {
+  return getJson<TasksetGate>(
+    `/api/projects/${encodeURIComponent(projectId)}/tasksets/${encodeURIComponent(name)}/gate`,
+  );
+}
+
+export function putTasksetGate(projectId: string, name: string, gate: GateConfig): Promise<TasksetGate> {
+  return request<TasksetGate>(
+    `/api/projects/${encodeURIComponent(projectId)}/tasksets/${encodeURIComponent(name)}/gate`,
+    { method: "PUT", body: JSON.stringify(gate) },
+  );
+}
+
+export function deleteTasksetGate(projectId: string, name: string): Promise<{ name: string; deleted: boolean }> {
+  return request<{ name: string; deleted: boolean }>(
+    `/api/projects/${encodeURIComponent(projectId)}/tasksets/${encodeURIComponent(name)}/gate`,
+    { method: "DELETE" },
+  );
+}
+
+export function createTarget(projectId: string, input: TargetInput): Promise<Target> {
+  return request<Target>(`/api/projects/${encodeURIComponent(projectId)}/targets`, {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export function updateTarget(id: string, input: Partial<TargetInput>): Promise<Target> {
+  return request<Target>(`/api/targets/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    body: JSON.stringify(input),
+  });
+}
+
+export function deleteTarget(id: string): Promise<{ id: string; name: string; deleted: boolean }> {
+  return request<{ id: string; name: string; deleted: boolean }>(`/api/targets/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+}
+
+export function targetUp(id: string): Promise<Target & { health: { healthy: boolean; detail: string } }> {
+  return request<Target & { health: { healthy: boolean; detail: string } }>(
+    `/api/targets/${encodeURIComponent(id)}/up`,
+    { method: "POST" },
+  );
+}
+
+export function targetDown(id: string): Promise<Target> {
+  return request<Target>(`/api/targets/${encodeURIComponent(id)}/down`, { method: "POST" });
+}
+
+export function targetHealth(id: string): Promise<TargetHealth> {
+  return getJson<TargetHealth>(`/api/targets/${encodeURIComponent(id)}/health`);
+}
+
+export function listRuns(params: {
+  project_id?: string;
+  taskset?: string;
+  limit?: number;
+}): Promise<Run[]> {
+  const query = new URLSearchParams();
+  if (params.project_id) query.set("project_id", params.project_id);
+  if (params.taskset) query.set("taskset", params.taskset);
+  if (params.limit) query.set("limit", String(params.limit));
+  return getJson<Run[]>(`/api/runs?${query}`);
+}
+
 export function createRun(input: { project_id: string; target: string; taskset: string }): Promise<Run> {
   return request<Run>("/api/runs", { method: "POST", body: JSON.stringify(input) });
 }
 
 export function getRun(id: string): Promise<Run> {
-  return request<Run>(`/api/runs/${encodeURIComponent(id)}`);
+  return getJson<Run>(`/api/runs/${encodeURIComponent(id)}`);
 }
 
 export function cancelRun(id: string): Promise<{ run_id: string; cancel_requested: boolean }> {
@@ -145,11 +246,15 @@ export function cancelRun(id: string): Promise<{ run_id: string; cancel_requeste
 }
 
 export function getReport(id: string): Promise<Report> {
-  return request<Report>(`/api/runs/${encodeURIComponent(id)}/report`);
+  return getJson<Report>(`/api/runs/${encodeURIComponent(id)}/report`);
+}
+
+export function getRunAttribution(id: string): Promise<AttributionRun> {
+  return getJson<AttributionRun>(`/api/runs/${encodeURIComponent(id)}/attribution`);
 }
 
 export function listEvents(id: string, after = 0): Promise<RunEvent[]> {
-  return request<RunEvent[]>(`/api/runs/${encodeURIComponent(id)}/events?after=${after}`);
+  return getJson<RunEvent[]>(`/api/runs/${encodeURIComponent(id)}/events?after=${after}`);
 }
 
 export function getSuggestions(id: string, refresh = false): Promise<Suggestion[]> {
@@ -193,11 +298,11 @@ export function rollbackChange(
 export function listChanges(projectId: string, status = "", limit = 100): Promise<ChangeRecord[]> {
   const query = new URLSearchParams({ limit: String(limit) });
   if (status) query.set("status", status);
-  return request<ChangeRecord[]>(`/api/projects/${encodeURIComponent(projectId)}/changes?${query}`);
+  return getJson<ChangeRecord[]>(`/api/projects/${encodeURIComponent(projectId)}/changes?${query}`);
 }
 
 export function getChange(id: string): Promise<ChangeRecord> {
-  return request<ChangeRecord>(`/api/changes/${encodeURIComponent(id)}`);
+  return getJson<ChangeRecord>(`/api/changes/${encodeURIComponent(id)}`);
 }
 
 export function reevaluateChange(id: string): Promise<EvaluateResult> {
@@ -206,11 +311,46 @@ export function reevaluateChange(id: string): Promise<EvaluateResult> {
   });
 }
 
-export function listExperience(id: string, q = "", limit = 50): Promise<ExperienceItem[]> {
+export function listExperience(params: {
+  project_id?: string;
+  q?: string;
+  status?: string;
+  kind?: string;
+  tag?: string;
+  scope?: string;
+  limit?: number;
+}): Promise<ExperienceItem[]> {
   const query = new URLSearchParams();
-  if (q) query.set("q", q);
-  query.set("limit", String(limit));
-  return request<ExperienceItem[]>(`/api/projects/${encodeURIComponent(id)}/experience?${query}`);
+  if (params.project_id) query.set("project_id", params.project_id);
+  if (params.q) query.set("q", params.q);
+  if (params.status) query.set("status", params.status);
+  if (params.kind) query.set("kind", params.kind);
+  if (params.tag) query.set("tag", params.tag);
+  if (params.scope) query.set("scope", params.scope);
+  query.set("limit", String(params.limit ?? 50));
+  return getJson<ExperienceItem[]>(`/api/experience?${query}`);
+}
+
+export function createExperience(input: ExperienceInput): Promise<ExperienceItem> {
+  return request<ExperienceItem>("/api/experience", { method: "POST", body: JSON.stringify(input) });
+}
+
+export function updateExperience(id: number, input: ExperiencePatch): Promise<ExperienceItem> {
+  return request<ExperienceItem>(`/api/experience/${id}`, {
+    method: "PATCH",
+    body: JSON.stringify(input),
+  });
+}
+
+export function deleteExperience(id: number): Promise<{ id: number; deleted: boolean }> {
+  return request<{ id: number; deleted: boolean }>(`/api/experience/${id}`, { method: "DELETE" });
+}
+
+export function mergeExperience(id: number, targetId: number): Promise<ExperienceItem> {
+  return request<ExperienceItem>(`/api/experience/${id}/merge`, {
+    method: "POST",
+    body: JSON.stringify({ target_id: targetId }),
+  });
 }
 
 export function runAblation(id: string): Promise<Ablation> {
@@ -221,6 +361,7 @@ const STREAM_EVENTS = [
   "run_started",
   "task_started",
   "task_done",
+  "gate_ready",
   "suggestions_ready",
   "run_finished",
   "run_cancelled",
@@ -257,6 +398,9 @@ export function streamEvents(
 
 export function errorMessage(error: unknown): string {
   if (error instanceof ApiRequestError) return `${error.message} (${error.code})`;
+  // A bare TypeError here means the request never reached the API (backend down
+  // or still starting up), so say that instead of the browser's "Failed to fetch".
+  if (error instanceof TypeError) return "无法连接后端 API，请确认服务已启动后重试";
   if (error instanceof Error) return error.message;
   return String(error);
 }

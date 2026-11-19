@@ -9,15 +9,17 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from evolva.compat import resolve_db_path, resolve_home
+from evolva.eval.goals import GateConfig, clear_gate, load_gate, meta_path, write_gate
 from evolva.project.discover import (
     default_manifest_path,
     discover_project,
     resolve_input_path,
     write_manifest,
 )
+from evolva.project.attribution import attribute_report
 from evolva.project.manifest import ProjectSpec
 from evolva.project.safety import PathGuard, UnsafePathError
 from evolva.project.scanner import scan_surfaces
@@ -42,6 +44,13 @@ from evolva.web.service import (
     verify_candidate_by_id,
 )
 from evolva.web.store import Store
+from evolva.web.targets import (
+    TargetSupervisor,
+    TargetValidationError,
+    lifecycle_for,
+    preflight_target,
+    validate_target,
+)
 from evolva.web.worker import RunWorker, load_tasks
 
 _TERMINAL = {"finished", "error", "cancelled"}
@@ -85,6 +94,59 @@ class TasksetRenameIn(BaseModel):
     new_name: str
 
 
+class GateIn(BaseModel):
+    strict: bool | None = None
+    min_pass_rate: float | None = None
+    min_score: float | None = None
+    max_p95_ms: int | None = None
+    max_cost_usd: float | None = None
+    no_regression: bool = False
+    baseline: str = ""
+    tags: list[str] = Field(default_factory=list)
+    tag_mode: str = "any"
+    risk_veto: bool = True
+
+
+class TargetIn(BaseModel):
+    name: str
+    type: str
+    config: dict[str, Any] = Field(default_factory=dict)
+
+
+class TargetPatch(BaseModel):
+    name: str | None = None
+    type: str | None = None
+    config: dict[str, Any] | None = None
+
+
+class ExperienceIn(BaseModel):
+    project_id: str
+    title: str
+    lesson: str
+    category: str = "prompt"
+    kind: str = "lesson"
+    status: str = "active"
+    tags: list[str] = Field(default_factory=list)
+    confidence: float = 0.6
+    applicability: str = ""
+
+
+class ExperiencePatch(BaseModel):
+    title: str | None = None
+    lesson: str | None = None
+    category: str | None = None
+    kind: str | None = None
+    status: str | None = None
+    tags: list[str] | None = None
+    confidence: float | None = None
+    applicability: str | None = None
+    scope: str | None = None
+
+
+class ExperienceMergeIn(BaseModel):
+    target_id: int
+
+
 _TASKSET_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.jsonl$")
 
 
@@ -108,18 +170,46 @@ def _taskset_path(home: Path, project_id: str, raw_name: str) -> tuple[Path, Pat
     return root, target
 
 
-def _taskset_entry(path: Path) -> dict[str, Any]:
+def _path_key(raw: str) -> str:
+    return str(Path(raw).expanduser().resolve())
+
+
+def _run_brief(run: dict[str, Any]) -> dict[str, Any]:
+    summary = run.get("summary") or {}
+    total = int(summary.get("total") or 0)
+    skipped = int(summary.get("skipped") or 0)
+    passed = int(summary.get("passed") or 0)
+    scored = int(summary.get("scored") or (total - skipped))
+    raw_rate = summary.get("pass_rate")
+    pass_rate = float(raw_rate) if raw_rate is not None else (passed / scored if scored else 0.0)
+    return {
+        "id": run["id"],
+        "status": run["status"],
+        "created_at": run["created_at"],
+        "ended_at": run.get("ended_at"),
+        "summary": summary,
+        "pass_rate": round(pass_rate, 4) if scored else None,
+        "gate": run.get("gate") or {},
+    }
+
+
+def _taskset_entry(path: Path, runs: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     try:
         count = len(load_tasks(path))
     except (OSError, ValueError):
         count = 0
     stat = path.stat()
+    runs = runs or []
+    gate, _error = load_gate(path)
     return {
         "name": path.name,
         "path": str(path),
         "count": count,
         "size_bytes": stat.st_size,
         "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(stat.st_mtime)),
+        "run_count": len(runs),
+        "last_run": _run_brief(runs[0]) if runs else None,
+        "gate": gate.to_dict() if gate is not None else None,
     }
 
 
@@ -133,11 +223,15 @@ def create_app(*, db_path: str | Path | None = None, clinic_home: str | Path | N
     worker = RunWorker(store, home)
     change_worker = ChangeEvalWorker(store, home)
     change_worker.recover()
+    supervisor = TargetSupervisor(store, home)
+    store.reset_target_statuses()
     app = FastAPI(title="EASE", version="0.1.0")
     app.state.store = store
     app.state.worker = worker
     app.state.change_worker = change_worker
+    app.state.target_supervisor = supervisor
     app.state.clinic_home = home
+    app.router.add_event_handler("shutdown", supervisor.stop_all)
 
     def ok(data: Any) -> dict[str, Any]:
         return {"data": data, "request_id": f"req_{uuid.uuid4().hex[:10]}"}
@@ -212,6 +306,117 @@ def create_app(*, db_path: str | Path | None = None, clinic_home: str | Path | N
             raise HTTPException(400, detail={"code": "INVALID_ARGUMENT", "message": f"surface is not readable text: {path}"}) from exc
         return ok({"path": guard.relative(target), "text": text[:256_000]})
 
+    def target_or_404(target_id: str) -> dict[str, Any]:
+        target = store.get_target(target_id)
+        if target is None:
+            raise HTTPException(404, detail={"code": "TARGET_NOT_FOUND", "message": f"target not found: {target_id}"})
+        return target
+
+    @app.post("/api/projects/{project_id}/targets", status_code=201)
+    def create_target(project_id: str, body: TargetIn) -> dict[str, Any]:
+        if store.get_project(project_id) is None:
+            raise HTTPException(404, detail={"code": "PROJECT_NOT_FOUND", "message": f"project not found: {project_id}"})
+        try:
+            name, type_, config = validate_target(name=body.name, type_=body.type, config=body.config)
+        except TargetValidationError as exc:
+            raise HTTPException(400, detail={"code": exc.code, "message": str(exc)}) from exc
+        row = store.upsert_target(
+            project_id=project_id,
+            name=name,
+            type_=type_,
+            lifecycle=lifecycle_for(type_),
+            config=config,
+        )
+        return ok(row)
+
+    @app.patch("/api/targets/{target_id}")
+    def update_target(target_id: str, body: TargetPatch) -> dict[str, Any]:
+        target = target_or_404(target_id)
+        if supervisor.has(target_id):
+            raise HTTPException(
+                409,
+                detail={"code": "TARGET_RUNNING", "message": "目标正在运行，请先停止再修改"},
+            )
+        project = store.get_project(str(target["project_id"]))
+        if project is None:
+            raise HTTPException(404, detail={"code": "PROJECT_NOT_FOUND", "message": "project not found"})
+        type_raw = body.type if body.type is not None else str(target["type"])
+        name_raw = body.name if body.name is not None else str(target["name"])
+        config = body.config if body.config is not None else dict(target.get("config") or {})
+        try:
+            name, type_, config = validate_target(name=name_raw, type_=type_raw, config=config)
+        except TargetValidationError as exc:
+            raise HTTPException(400, detail={"code": exc.code, "message": str(exc)}) from exc
+        if any(item["name"] == name and item["id"] != target_id for item in project["targets"]):
+            raise HTTPException(409, detail={"code": "TARGET_NAME_TAKEN", "message": f"target name already exists: {name}"})
+        updated = store.update_target(
+            target_id,
+            name=name,
+            type_=type_,
+            lifecycle=lifecycle_for(type_),
+            config=config,
+        )
+        return ok(updated)
+
+    @app.delete("/api/targets/{target_id}")
+    def delete_target(target_id: str) -> dict[str, Any]:
+        target = target_or_404(target_id)
+        if supervisor.has(target_id):
+            raise HTTPException(
+                409,
+                detail={"code": "TARGET_RUNNING", "message": "目标正在运行，请先停止再删除"},
+            )
+        run_count = store.target_run_count(target_id)
+        if run_count:
+            raise HTTPException(
+                409,
+                detail={
+                    "code": "TARGET_IN_USE",
+                    "message": f"该目标已有 {run_count} 次评测记录，保留它以便追溯历史",
+                },
+            )
+        store.delete_target(target_id)
+        return ok({"id": target_id, "name": target["name"], "deleted": True})
+
+    @app.post("/api/targets/{target_id}/up")
+    def up_target(target_id: str) -> dict[str, Any]:
+        target = target_or_404(target_id)
+        project = store.get_project(str(target["project_id"]))
+        if project is None:
+            raise HTTPException(404, detail={"code": "PROJECT_NOT_FOUND", "message": "project not found"})
+        try:
+            adapter = supervisor.up(project, target)
+        except TargetValidationError as exc:
+            status_code = 409 if exc.code == "TARGET_NOT_MANAGED" else 400
+            raise HTTPException(status_code, detail={"code": exc.code, "message": str(exc)}) from exc
+        updated = store.get_target(target_id) or target
+        return ok({**updated, "health": {"healthy": bool(adapter.health()), "detail": "managed process"}})
+
+    @app.post("/api/targets/{target_id}/down")
+    def down_target(target_id: str) -> dict[str, Any]:
+        target = target_or_404(target_id)
+        if target.get("lifecycle") != "managed":
+            raise HTTPException(
+                409,
+                detail={"code": "TARGET_NOT_MANAGED", "message": "外部目标由你自行启停"},
+            )
+        supervisor.down(target_id)
+        return ok(store.get_target(target_id) or target)
+
+    @app.get("/api/targets/{target_id}/health")
+    def target_health(target_id: str) -> dict[str, Any]:
+        target = target_or_404(target_id)
+        health = supervisor.health(target)
+        return ok(
+            {
+                "target_id": target_id,
+                "status": target["status"],
+                "healthy": bool(health.get("healthy")),
+                "detail": str(health.get("detail") or ""),
+                "url": str(health.get("url") or ""),
+            }
+        )
+
     @app.get("/api/tasksets/preview")
     def preview_taskset(path: str) -> dict[str, Any]:
         taskset = Path(path).expanduser().resolve()
@@ -244,6 +449,9 @@ def create_app(*, db_path: str | Path | None = None, clinic_home: str | Path | N
         if project is None:
             raise HTTPException(404, detail={"code": "PROJECT_NOT_FOUND", "message": f"project not found: {project_id}"})
         root = _taskset_dir(home, project["id"])
+        runs_by_path: dict[str, list[dict[str, Any]]] = {}
+        for run in store.list_runs(project_id=project["id"]):
+            runs_by_path.setdefault(_path_key(run["taskset_path"]), []).append(run)
         entries: list[dict[str, Any]] = []
         if root.is_dir():
             for item in root.iterdir():
@@ -251,7 +459,7 @@ def create_app(*, db_path: str | Path | None = None, clinic_home: str | Path | N
                     continue
                 if not _TASKSET_NAME.match(item.name) or ".." in item.name:
                     continue
-                entries.append(_taskset_entry(item))
+                entries.append(_taskset_entry(item, runs_by_path.get(_path_key(str(item)))))
         entries.sort(key=lambda entry: (entry["updated_at"], entry["name"]), reverse=True)
         return ok({"directory": str(root), "tasksets": entries})
 
@@ -310,6 +518,13 @@ def create_app(*, db_path: str | Path | None = None, clinic_home: str | Path | N
         _root, destination = _taskset_path(home, project["id"], new_name)
         if destination.exists():
             raise HTTPException(409, detail={"code": "TASKSET_EXISTS", "message": f"taskset already exists: {new_name}"})
+        source_meta = meta_path(source)
+        destination_meta = meta_path(destination)
+        if source_meta.exists() and destination_meta.exists():
+            raise HTTPException(
+                409,
+                detail={"code": "TASKSET_EXISTS", "message": f"gate sidecar already exists: {destination_meta.name}"},
+            )
         try:
             source.rename(destination)
         except FileNotFoundError as exc:
@@ -318,6 +533,20 @@ def create_app(*, db_path: str | Path | None = None, clinic_home: str | Path | N
             raise HTTPException(409, detail={"code": "TASKSET_EXISTS", "message": f"taskset already exists: {new_name}"}) from exc
         except OSError as exc:
             raise HTTPException(400, detail={"code": "INVALID_ARGUMENT", "message": str(exc)}) from exc
+        if source_meta.exists():
+            try:
+                source_meta.rename(destination_meta)
+            except OSError as exc:
+                destination.rename(source)
+                raise HTTPException(
+                    400,
+                    detail={"code": "INVALID_ARGUMENT", "message": f"failed to move gate sidecar: {exc}"},
+                ) from exc
+        store.reassign_run_taskset(
+            project_id=project["id"],
+            old_path=_path_key(str(source)),
+            new_path=_path_key(str(destination)),
+        )
         return ok({"name": new_name, "old_name": source.name, "path": str(destination)})
 
     @app.delete("/api/projects/{project_id}/tasksets/{name}")
@@ -332,7 +561,75 @@ def create_app(*, db_path: str | Path | None = None, clinic_home: str | Path | N
             raise HTTPException(404, detail={"code": "TASKSET_NOT_FOUND", "message": f"taskset not found: {name}"}) from exc
         except OSError as exc:
             raise HTTPException(400, detail={"code": "INVALID_ARGUMENT", "message": str(exc)}) from exc
+        sidecar = meta_path(path)
+        if sidecar.exists():
+            try:
+                sidecar.unlink()
+            except OSError:
+                pass
         return ok({"deleted": name, "path": str(path)})
+
+    def _gate_target(project_id: str, name: str) -> tuple[dict[str, Any], Path]:
+        project = store.get_project(project_id)
+        if project is None:
+            raise HTTPException(404, detail={"code": "PROJECT_NOT_FOUND", "message": f"project not found: {project_id}"})
+        _root, path = _taskset_path(home, project["id"], name)
+        if not path.is_file():
+            raise HTTPException(404, detail={"code": "TASKSET_NOT_FOUND", "message": f"taskset not found: {name}"})
+        sidecar = meta_path(path)
+        if sidecar.is_symlink():
+            raise HTTPException(403, detail={"code": "WRITE_DENIED", "message": f"gate sidecar is a symlink: {sidecar.name}"})
+        return project, path
+
+    def _gate_payload(path: Path) -> dict[str, Any]:
+        gate, error = load_gate(path)
+        if error:
+            raise HTTPException(400, detail={"code": "INVALID_GATE", "message": error})
+        return {
+            "name": path.name,
+            "path": str(path),
+            "gate": gate.to_dict() if gate is not None else None,
+            "defaults": GateConfig().to_dict(),
+        }
+
+    @app.get("/api/projects/{project_id}/tasksets/{name}/gate")
+    def get_taskset_gate(project_id: str, name: str) -> dict[str, Any]:
+        _project, path = _gate_target(project_id, name)
+        return ok(_gate_payload(path))
+
+    @app.put("/api/projects/{project_id}/tasksets/{name}/gate")
+    def put_taskset_gate(project_id: str, name: str, body: GateIn) -> dict[str, Any]:
+        _project, path = _gate_target(project_id, name)
+        config = GateConfig.from_dict(body.model_dump())
+        if config.errors:
+            raise HTTPException(
+                400,
+                detail={"code": "INVALID_GATE", "message": "; ".join(config.errors)},
+            )
+        if config.is_empty():
+            clear_gate(path)
+        else:
+            try:
+                write_gate(path, config)
+            except OSError as exc:
+                raise HTTPException(400, detail={"code": "INVALID_GATE", "message": str(exc)}) from exc
+        return ok(_gate_payload(path))
+
+    @app.delete("/api/projects/{project_id}/tasksets/{name}/gate")
+    def delete_taskset_gate(project_id: str, name: str) -> dict[str, Any]:
+        _project, path = _gate_target(project_id, name)
+        deleted = clear_gate(path)
+        return ok({"name": name, "deleted": deleted})
+
+    @app.get("/api/runs")
+    def list_runs(project_id: str | None = None, taskset: str | None = None, limit: int = 50) -> dict[str, Any]:
+        if project_id is not None and store.get_project(project_id) is None:
+            raise HTTPException(404, detail={"code": "PROJECT_NOT_FOUND", "message": f"project not found: {project_id}"})
+        runs = store.list_runs(project_id=project_id)
+        if taskset:
+            wanted = _path_key(taskset)
+            runs = [run for run in runs if run["taskset_path"] and _path_key(run["taskset_path"]) == wanted]
+        return ok(runs[: max(1, min(int(limit), 200))])
 
     @app.post("/api/runs", status_code=202)
     def create_run(body: RunIn) -> dict[str, Any]:
@@ -350,6 +647,10 @@ def create_app(*, db_path: str | Path | None = None, clinic_home: str | Path | N
                 raise ValueError("taskset is empty")
         except (ValueError, json.JSONDecodeError) as exc:
             raise HTTPException(400, detail={"code": "INVALID_ARGUMENT", "message": str(exc)}) from exc
+        try:
+            preflight_target(target)
+        except TargetValidationError as exc:
+            raise HTTPException(409, detail={"code": exc.code, "message": str(exc)}) from exc
         run = store.create_run(project_id=project["id"], target_id=target["id"], taskset_path=str(taskset))
         worker.start(run["id"])
         return ok(store.get_run(run["id"]))
@@ -369,6 +670,26 @@ def create_app(*, db_path: str | Path | None = None, clinic_home: str | Path | N
         if not run["report_path"]:
             raise HTTPException(409, detail={"code": "TARGET_UNAVAILABLE", "message": f"run has no report yet: {run['status']}"})
         return ok(json.loads(Path(run["report_path"]).read_text(encoding="utf-8")))
+
+    @app.get("/api/runs/{run_id}/attribution")
+    def get_attribution(run_id: str) -> dict[str, Any]:
+        run = store.get_run(run_id)
+        if run is None:
+            raise HTTPException(404, detail={"code": "RUN_NOT_FOUND", "message": f"run not found: {run_id}"})
+        if not run["report_path"]:
+            raise HTTPException(409, detail={"code": "REPORT_NOT_READY", "message": f"run has no report yet: {run['status']}"})
+        try:
+            report = json.loads(Path(run["report_path"]).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise HTTPException(400, detail={"code": "INVALID_ARGUMENT", "message": str(exc)}) from exc
+        existing = report.get("attribution")
+        if isinstance(existing, dict):
+            return ok(existing)
+        try:
+            tasks = load_tasks(run["taskset_path"])
+        except (OSError, ValueError):
+            tasks = []
+        return ok(attribute_report(report, tasks))
 
     @app.get("/api/runs/{run_id}/suggestions")
     def get_suggestions(run_id: str, refresh: bool = False) -> dict[str, Any]:
@@ -484,12 +805,105 @@ def create_app(*, db_path: str | Path | None = None, clinic_home: str | Path | N
         except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
             raise HTTPException(400, detail={"code": "INVALID_ARGUMENT", "message": str(exc)}) from exc
 
+    def experience_or_404(experience_id: int) -> dict[str, Any]:
+        item = store.get_experience(experience_id)
+        if item is None:
+            raise HTTPException(
+                404,
+                detail={"code": "EXPERIENCE_NOT_FOUND", "message": f"experience not found: {experience_id}"},
+            )
+        return item
+
+    def experience_payload(item: dict[str, Any]) -> dict[str, Any]:
+        project = store.get_project(str(item["project_id"]))
+        return {**item, "project_name": project["name"] if project else item["project_id"]}
+
     @app.get("/api/projects/{project_id}/experience")
     def list_experience(project_id: str, q: str = "", limit: int = 10) -> dict[str, Any]:
         if store.get_project(project_id) is None:
             raise HTTPException(404, detail={"code": "PROJECT_NOT_FOUND", "message": f"project not found: {project_id}"})
         rows = store.search_experience(project_id, q, limit=limit) if q else store.list_experience(project_id, limit=limit)
         return ok(rows)
+
+    @app.get("/api/experience")
+    def list_all_experience(
+        project_id: str | None = None,
+        q: str = "",
+        status: str | None = None,
+        kind: str | None = None,
+        tag: str | None = None,
+        scope: str | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        if project_id is not None and store.get_project(project_id) is None:
+            raise HTTPException(404, detail={"code": "PROJECT_NOT_FOUND", "message": f"project not found: {project_id}"})
+        capped = max(1, min(int(limit), 500))
+        if q:
+            rows = store.search_experience(
+                project_id, q, limit=capped, status=status or "active", scope=scope
+            )
+        else:
+            rows = store.list_experience(
+                project_id, status=status, kind=kind, tag=tag, scope=scope, limit=capped
+            )
+        return ok([experience_payload(row) for row in rows])
+
+    @app.post("/api/experience", status_code=201)
+    def create_experience(body: ExperienceIn) -> dict[str, Any]:
+        if store.get_project(body.project_id) is None:
+            raise HTTPException(404, detail={"code": "PROJECT_NOT_FOUND", "message": f"project not found: {body.project_id}"})
+        title = body.title.strip()
+        lesson = body.lesson.strip()
+        if not title or not lesson:
+            raise HTTPException(400, detail={"code": "INVALID_ARGUMENT", "message": "title and lesson are required"})
+        item = store.create_experience(
+            project_id=body.project_id,
+            title=title,
+            lesson=lesson,
+            category=body.category,
+            kind=body.kind,
+            status=body.status,
+            tags=body.tags,
+            confidence=body.confidence,
+            applicability=body.applicability,
+        )
+        return ok(experience_payload(item))
+
+    @app.patch("/api/experience/{experience_id}")
+    def patch_experience(experience_id: int, body: ExperiencePatch) -> dict[str, Any]:
+        experience_or_404(experience_id)
+        fields = body.model_dump(exclude_none=True)
+        if "title" in fields:
+            fields["title"] = str(fields["title"]).strip()
+            if not fields["title"]:
+                raise HTTPException(400, detail={"code": "INVALID_ARGUMENT", "message": "title cannot be empty"})
+        if "lesson" in fields:
+            fields["lesson"] = str(fields["lesson"]).strip()
+            if not fields["lesson"]:
+                raise HTTPException(400, detail={"code": "INVALID_ARGUMENT", "message": "lesson cannot be empty"})
+        if "scope" in fields and fields["scope"] not in {"project", "global"}:
+            raise HTTPException(
+                400,
+                detail={"code": "INVALID_ARGUMENT", "message": "scope must be 'project' or 'global'"},
+            )
+        updated = store.update_experience(experience_id, **fields)
+        return ok(experience_payload(updated or experience_or_404(experience_id)))
+
+    @app.delete("/api/experience/{experience_id}")
+    def delete_experience(experience_id: int) -> dict[str, Any]:
+        experience_or_404(experience_id)
+        store.delete_experience(experience_id)
+        return ok({"id": experience_id, "deleted": True})
+
+    @app.post("/api/experience/{experience_id}/merge")
+    def merge_experience(experience_id: int, body: ExperienceMergeIn) -> dict[str, Any]:
+        experience_or_404(experience_id)
+        experience_or_404(body.target_id)
+        try:
+            merged = store.merge_experience(experience_id, body.target_id)
+        except ValueError as exc:
+            raise HTTPException(400, detail={"code": "INVALID_ARGUMENT", "message": str(exc)}) from exc
+        return ok(experience_payload(merged))
 
     @app.get("/api/runs/{run_id}/events")
     def list_events(run_id: str, after: int = 0) -> dict[str, Any]:

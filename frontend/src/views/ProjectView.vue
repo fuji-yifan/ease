@@ -5,18 +5,25 @@ import { useRouter } from "vue-router";
 import AppEmptyState from "../components/AppEmptyState.vue";
 import AppIcon from "../components/AppIcon.vue";
 import AppPageHeader from "../components/AppPageHeader.vue";
+import LoadErrorState from "../components/LoadErrorState.vue";
 import StatusChip from "../components/StatusChip.vue";
 import { useAppToast } from "../composables/useAppToast";
 import {
   createRun,
+  createTarget,
+  deleteTarget,
   errorMessage,
   getProject,
   getSurfaceContent,
   listSurfaces,
   listTasksets,
+  targetDown,
+  targetHealth,
+  targetUp,
+  updateTarget,
 } from "../api";
 import { useEaseStore } from "../stores/ease";
-import type { Project, SurfaceFile, SurfaceListing, TasksetEntry } from "../types";
+import type { Project, SurfaceFile, SurfaceListing, Target, TargetHealth, TasksetEntry } from "../types";
 
 const props = defineProps<{ id: string }>();
 const store = useEaseStore();
@@ -26,6 +33,7 @@ const toast = useAppToast();
 const project = ref<Project | null>(null);
 const surfaces = ref<SurfaceListing | null>(null);
 const loading = ref(false);
+const projectError = ref("");
 const surfaceError = ref("");
 const tasksetError = ref("");
 const tasksets = ref<TasksetEntry[]>([]);
@@ -34,17 +42,214 @@ const starting = ref(false);
 const previewOpen = ref(false);
 const preview = reactive({ path: "", text: "", loading: false });
 
+type ChipTone = "primary" | "success" | "warning" | "danger" | "info" | "secondary";
+
+const targetTypes = [
+  { value: "http_json", label: "http_json · 自定义 HTTP/SSE" },
+  { value: "http_openai", label: "http_openai · OpenAI 兼容" },
+  { value: "process_http", label: "process_http · EASE 托管进程" },
+  { value: "evolva_native", label: "evolva_native · 内置 agent" },
+];
+
+const configTemplates: Record<string, Record<string, unknown>> = {
+  http_json: {
+    base_url: "http://127.0.0.1:3000",
+    health_path: "/health",
+    path: "/api/chat",
+    method: "POST",
+    request: {},
+  },
+  http_openai: { base_url: "http://127.0.0.1:3000/v1", model: "", api_key_env: "" },
+  process_http: {
+    command: ["pnpm", "run", "dev"],
+    cwd: ".",
+    health_path: "/health",
+    port: 3000,
+    startup_timeout_s: 60,
+  },
+  evolva_native: {},
+};
+
+const targetModalOpen = ref(false);
+const targetSaving = ref(false);
+const targetEditing = ref<Target | null>(null);
+const targetForm = reactive({ name: "", type: "http_json", configText: "" });
+const targetActionId = ref("");
+const healthById = reactive<Record<string, TargetHealth>>({});
+const deleteTargetOpen = ref(false);
+const deleteTargetRow = ref<Target | null>(null);
+const deleteTargetLoading = ref(false);
+
+watch(
+  () => targetForm.type,
+  (type) => {
+    if (!targetEditing.value) {
+      targetForm.configText = JSON.stringify(configTemplates[type] ?? {}, null, 2);
+    }
+  },
+);
+
+function openTargetCreate() {
+  targetEditing.value = null;
+  targetForm.name = "";
+  targetForm.type = "http_json";
+  targetForm.configText = JSON.stringify(configTemplates.http_json, null, 2);
+  targetModalOpen.value = true;
+}
+
+function openTargetEdit(target: Target) {
+  targetEditing.value = target;
+  targetForm.name = target.name;
+  targetForm.type = target.type;
+  targetForm.configText = JSON.stringify(target.config ?? {}, null, 2);
+  targetModalOpen.value = true;
+}
+
+async function saveTarget() {
+  if (!project.value) return;
+  const name = targetForm.name.trim();
+  if (!name) {
+    toast.warning("请填写目标名称");
+    return;
+  }
+  let config: Record<string, unknown>;
+  try {
+    const parsed: unknown = JSON.parse(targetForm.configText || "{}");
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("not an object");
+    config = parsed as Record<string, unknown>;
+  } catch {
+    toast.error("连接配置必须是合法的 JSON 对象");
+    return;
+  }
+  targetSaving.value = true;
+  try {
+    if (targetEditing.value) {
+      await updateTarget(targetEditing.value.id, { name, type: targetForm.type, config });
+      toast.success("目标已更新");
+    } else {
+      await createTarget(project.value.id, { name, type: targetForm.type, config });
+      toast.success("目标已创建");
+    }
+    targetModalOpen.value = false;
+    await load();
+  } catch (error) {
+    toast.error(errorMessage(error));
+  } finally {
+    targetSaving.value = false;
+  }
+}
+
+async function toggleTarget(target: Target) {
+  targetActionId.value = target.id;
+  try {
+    if (target.status === "running") {
+      await targetDown(target.id);
+      toast.success(`已停止 ${target.name}`);
+    } else {
+      await targetUp(target.id);
+      toast.success(`已启动 ${target.name}`);
+    }
+    await load();
+    await checkTargetHealth(target);
+  } catch (error) {
+    toast.error(errorMessage(error));
+  } finally {
+    targetActionId.value = "";
+  }
+}
+
+async function checkTargetHealth(target: Target, silent = false) {
+  targetActionId.value = target.id;
+  try {
+    const health = await targetHealth(target.id);
+    healthById[target.id] = health;
+    if (silent) return;
+    if (health.healthy) toast.success(`${target.name} 可达`);
+    else toast.warning(`${target.name} 不可达：${health.detail}`);
+  } catch (error) {
+    if (!silent) toast.error(errorMessage(error));
+  } finally {
+    targetActionId.value = "";
+  }
+}
+
+function askDeleteTarget(target: Target) {
+  deleteTargetRow.value = target;
+  deleteTargetOpen.value = true;
+}
+
+async function confirmDeleteTarget() {
+  const target = deleteTargetRow.value;
+  if (!target) return;
+  deleteTargetLoading.value = true;
+  try {
+    await deleteTarget(target.id);
+    deleteTargetOpen.value = false;
+    deleteTargetRow.value = null;
+    await load();
+    toast.success("目标已删除");
+  } catch (error) {
+    toast.error(errorMessage(error));
+  } finally {
+    deleteTargetLoading.value = false;
+  }
+}
+
+function targetStatusLabel(target: Target): string {
+  const health = healthById[target.id];
+  if (target.lifecycle === "managed") {
+    if (target.status === "running") return "运行中";
+    if (target.status === "error") return "启动失败";
+    return "已停止";
+  }
+  if (health) return health.healthy ? "可达" : "不可达";
+  return "未探测";
+}
+
+function targetStatusTone(target: Target): ChipTone {
+  const health = healthById[target.id];
+  if (target.lifecycle === "managed") {
+    if (target.status === "running") return "success";
+    if (target.status === "error") return "danger";
+    return "info";
+  }
+  if (health) return health.healthy ? "success" : "danger";
+  return "info";
+}
+
 const form = reactive({ target: "", taskset: "" });
+
+const selectedTarget = computed(
+  () => project.value?.targets.find((item) => item.name === form.target) ?? null,
+);
+
+const selectedHealth = computed(() => {
+  const target = selectedTarget.value;
+  return target ? healthById[target.id] : undefined;
+});
+
+// Probe as soon as an external target is selected so the first click does not
+// fail with a cryptic connection error.
+watch(
+  () => form.target,
+  (name) => {
+    const target = project.value?.targets.find((item) => item.name === name);
+    if (!target || target.lifecycle === "managed" || healthById[target.id]) return;
+    void checkTargetHealth(target, true);
+  },
+);
 
 const tasksetOptions = computed(() =>
   tasksets.value.map((item) => ({ ...item, label: `${item.name} · ${item.count} 条` })),
 );
 
 const targetColumns = [
-  { key: "name", label: "名称", width: 150 },
-  { key: "type", label: "类型", width: 160 },
+  { key: "name", label: "名称", width: 140 },
+  { key: "type", label: "类型", width: 150 },
   { key: "lifecycle", label: "接入方式", width: 150 },
+  { key: "status", label: "状态", width: 110 },
   { key: "config", label: "连接配置" },
+  { key: "actions", label: "操作", width: 250, thAlign: "right" as const, tdAlign: "right" as const },
 ];
 
 const surfaceColumns = [
@@ -68,15 +273,20 @@ function pickTaskset(list: TasksetEntry[]): string {
 
 async function load() {
   loading.value = true;
+  projectError.value = "";
   surfaceError.value = "";
   tasksetError.value = "";
   tasksets.value = [];
   tasksetDirectory.value = "";
   form.taskset = "";
+  for (const key of Object.keys(healthById)) delete healthById[key];
   try {
     project.value = await getProject(props.id);
     store.rememberProject(props.id);
-    if (!form.target) form.target = project.value.targets[0]?.name ?? "";
+    const targetNames = project.value.targets.map((item) => item.name);
+    if (!form.target || !targetNames.includes(form.target)) {
+      form.target = targetNames[0] ?? "";
+    }
     const [surfaceResult, tasksetResult] = await Promise.all([
       listSurfaces(props.id).then(
         (value) => ({ ok: true as const, value }),
@@ -101,7 +311,9 @@ async function load() {
       tasksetError.value = errorMessage(tasksetResult.reason);
     }
   } catch (error) {
-    toast.error(errorMessage(error));
+    const message = errorMessage(error);
+    projectError.value = message;
+    toast.error(message);
     project.value = null;
   } finally {
     loading.value = false;
@@ -146,6 +358,10 @@ async function startRun() {
     store.rememberProjectTaskset(project.value.id, form.taskset);
     router.push(`/runs/${run.id}`);
   } catch (error) {
+    // Backend preflight rejects unreachable targets or expired credentials;
+    // refresh the status chip so the page reflects why the run did not start.
+    const target = selectedTarget.value;
+    if (target) void checkTargetHealth(target, true);
     toast.error(errorMessage(error));
   } finally {
     starting.value = false;
@@ -168,7 +384,11 @@ async function startRun() {
         <AppIcon name="history" :size="16" />
         变更记录
       </VaButton>
-      <VaButton preset="secondary" class="ease-btn-outline" @click="router.push(`/projects/${props.id}/experience`)">
+      <VaButton
+        preset="secondary"
+        class="ease-btn-outline"
+        @click="router.push({ path: '/experience', query: { project_id: props.id } })"
+      >
         <AppIcon name="experience" :size="16" />
         经验库
       </VaButton>
@@ -204,7 +424,13 @@ async function startRun() {
       </div>
 
       <div class="panel">
-        <h2 class="panel-title">接入目标（两种接入方式）</h2>
+        <div class="panel-heading">
+          <h2 class="panel-title">接入目标</h2>
+          <VaButton size="small" class="ease-btn-primary" @click="openTargetCreate">
+            <AppIcon name="plus" :size="16" />
+            新增目标
+          </VaButton>
+        </div>
         <div class="table-wrap">
           <VaDataTable class="ease-table" :items="project.targets" :columns="targetColumns" hoverable>
             <template #cell(name)="{ rowData }">
@@ -219,15 +445,59 @@ async function startRun() {
                 :tone="rowData.lifecycle === 'managed' ? 'success' : 'info'"
               />
             </template>
+            <template #cell(status)="{ rowData }">
+              <span :title="healthById[rowData.id]?.detail || ''">
+                <StatusChip :label="targetStatusLabel(rowData)" :tone="targetStatusTone(rowData)" />
+              </span>
+            </template>
             <template #cell(config)="{ rowData }">
               <span class="mono muted">
                 {{ rowData.config.base_url || rowData.config.command || "—" }}
               </span>
             </template>
+            <template #cell(actions)="{ rowData }">
+              <div class="row-actions">
+                <VaButton
+                  preset="secondary"
+                  size="small"
+                  class="ease-btn-outline"
+                  :loading="targetActionId === rowData.id"
+                  @click="checkTargetHealth(rowData)"
+                >
+                  探测
+                </VaButton>
+                <VaButton
+                  v-if="rowData.lifecycle === 'managed'"
+                  preset="secondary"
+                  size="small"
+                  class="ease-btn-outline"
+                  :loading="targetActionId === rowData.id"
+                  @click="toggleTarget(rowData)"
+                >
+                  {{ rowData.status === "running" ? "停止" : "启动" }}
+                </VaButton>
+                <VaButton
+                  preset="secondary"
+                  size="small"
+                  class="ease-btn-outline"
+                  @click="openTargetEdit(rowData)"
+                >
+                  编辑
+                </VaButton>
+                <VaButton
+                  preset="secondary"
+                  size="small"
+                  class="ease-btn-outline"
+                  @click="askDeleteTarget(rowData)"
+                >
+                  删除
+                </VaButton>
+              </div>
+            </template>
           </VaDataTable>
         </div>
         <p class="page-sub hint">
-          托管启动由 EASE 负责拉起进程并在评测结束后回收；外部服务由你自行启动，EASE 只做 HTTP 调用，不会重启或探测它是否在线。
+          在线新增/编辑的目标保存在 EASE 数据库，不会改写被检项目的 manifest；托管目标可在此启动/停止，外部目标只做健康探测。
         </p>
       </div>
 
@@ -299,6 +569,13 @@ safety:
             />
           </label>
         </div>
+        <VaAlert
+          v-if="selectedHealth && !selectedHealth.healthy"
+          :title="`接入目标不可达：${selectedHealth.detail || '连接失败'}`"
+          color="warning"
+          border="left"
+          class="block-gap"
+        />
         <VaAlert v-if="tasksetError" :title="tasksetError" color="warning" border="left" class="block-gap" />
         <p v-else-if="!tasksets.length" class="muted hint">
           这个项目还没有任务集，先到「任务集」页生成或保存一份再回来评测。
@@ -323,6 +600,12 @@ safety:
         </div>
       </div>
     </template>
+    <LoadErrorState
+      v-else-if="projectError"
+      title="项目加载失败"
+      :message="projectError"
+      @retry="load"
+    />
   </VaInnerLoading>
 
   <VaModal v-model="previewOpen" :title="preview.path" size="large" close-button hide-default-actions>
@@ -331,6 +614,50 @@ safety:
     <template #footer>
       <div class="modal-footer">
         <VaButton preset="secondary" class="ease-btn-outline" @click="previewOpen = false">关闭</VaButton>
+      </div>
+    </template>
+  </VaModal>
+
+  <VaModal
+    v-model="targetModalOpen"
+    :title="targetEditing ? '编辑接入目标' : '新增接入目标'"
+    size="large"
+    close-button
+    hide-default-actions
+  >
+    <div class="target-form">
+      <label class="field">
+        <span class="field__label">名称</span>
+        <VaInput v-model="targetForm.name" placeholder="live" />
+      </label>
+      <label class="field">
+        <span class="field__label">类型</span>
+        <VaSelect v-model="targetForm.type" :options="targetTypes" text-by="label" value-by="value" />
+      </label>
+      <label class="field field--wide">
+        <span class="field__label">连接配置（JSON）</span>
+        <VaTextarea v-model="targetForm.configText" autosize :min-rows="10" :max-rows="20" class="mono" />
+      </label>
+      <p class="page-sub muted field--wide">
+        不要把 api_key 写进配置；用 api_key_env 指向服务端环境变量。
+      </p>
+    </div>
+    <template #footer>
+      <div class="modal-footer">
+        <VaButton preset="secondary" class="ease-btn-outline" @click="targetModalOpen = false">取消</VaButton>
+        <VaButton class="ease-btn-primary" :loading="targetSaving" @click="saveTarget">保存</VaButton>
+      </div>
+    </template>
+  </VaModal>
+
+  <VaModal v-model="deleteTargetOpen" title="删除接入目标" close-button hide-default-actions>
+    <p>
+      确定删除目标「<strong>{{ deleteTargetRow?.name }}</strong>」？已有评测记录的目标会被拒绝删除，以保留历史追溯。
+    </p>
+    <template #footer>
+      <div class="modal-footer">
+        <VaButton preset="secondary" class="ease-btn-outline" @click="deleteTargetOpen = false">取消</VaButton>
+        <VaButton color="danger" :loading="deleteTargetLoading" @click="confirmDeleteTarget">删除</VaButton>
       </div>
     </template>
   </VaModal>
@@ -364,6 +691,35 @@ safety:
 
 .hint {
   margin: 12px 0 0;
+}
+
+.panel-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.panel-heading .panel-title {
+  margin: 0;
+}
+
+.row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.target-form {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.target-form .field--wide {
+  grid-column: 1 / -1;
 }
 
 .yaml-example {
@@ -402,7 +758,8 @@ safety:
 
 @media (max-width: 767px) {
   .detail-grid,
-  .run-form {
+  .run-form,
+  .target-form {
     grid-template-columns: 1fr;
   }
 }

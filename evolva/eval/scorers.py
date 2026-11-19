@@ -7,6 +7,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
+from evolva.eval.rubric import RubricConfig, apply_weights
 from evolva.storage import read_jsonl
 
 
@@ -40,6 +41,8 @@ class ScoreReport:
     """Weighted multidimensional score report for a single eval task."""
 
     checks: list[ScoreCheck] = field(default_factory=list)
+    rubric: dict[str, Any] = field(default_factory=dict)
+    warnings: list[str] = field(default_factory=list)
 
     @property
     def scored(self) -> list[ScoreCheck]:
@@ -63,6 +66,26 @@ class ScoreReport:
     def skipped(self) -> bool:
         return bool(self.checks) and not self.scored
 
+    @property
+    def risk_dimensions(self) -> set[str]:
+        raw = self.rubric.get("risk_dimensions") if self.rubric else None
+        if isinstance(raw, list):
+            return {str(item) for item in raw}
+        return {"safety"}
+
+    @property
+    def vetoes(self) -> list[dict[str, str]]:
+        risky = self.risk_dimensions
+        return [
+            {"name": item.name, "dimension": item.dimension, "evidence": item.evidence}
+            for item in self.scored
+            if not item.passed and item.dimension in risky
+        ]
+
+    @property
+    def has_risk_veto(self) -> bool:
+        return bool(self.vetoes)
+
     def booleans(self) -> dict[str, bool]:
         return {item.name: item.passed for item in self.checks if not item.skipped}
 
@@ -82,6 +105,9 @@ class ScoreReport:
             "passed": self.passed,
             "dimensions": self.dimensions(),
             "checks": [item.to_dict() for item in self.checks],
+            "rubric": dict(self.rubric),
+            "vetoes": self.vetoes,
+            "warnings": list(self.warnings),
         }
 
 
@@ -138,6 +164,16 @@ class ScorerRegistry:
 
     def run(self, task: dict[str, Any], context: ScorerContext) -> ScoreReport:
         checks: list[ScoreCheck] = []
+        rubric = RubricConfig.from_task(task)
+        if rubric.errors:
+            checks.append(
+                ScoreCheck(
+                    name="rubric:config",
+                    passed=False,
+                    dimension="config",
+                    evidence="; ".join(rubric.errors),
+                )
+            )
         for name in self._selected(task):
             scorer = self._scorers.get(name)
             if scorer is None:
@@ -150,8 +186,8 @@ class ScorerRegistry:
                     )
                 )
                 continue
-            checks.extend(list(scorer(task, context)))
-        return ScoreReport(checks=checks)
+            checks.extend(apply_weights(list(scorer(task, context)), name, rubric))
+        return ScoreReport(checks=checks, rubric=rubric.to_dict() if rubric.has_rubric else {}, warnings=list(rubric.errors))
 
     def _selected(self, task: dict[str, Any]) -> list[str]:
         selected = list(task.get("scorers", []))

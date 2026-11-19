@@ -201,6 +201,72 @@ def test_invalid_names_and_unknown_project(tmp_path: Path) -> None:
         assert response.json()["error"]["code"] == "PROJECT_NOT_FOUND"
 
 
+def test_list_runs_filters_and_taskset_stats(tmp_path: Path) -> None:
+    client, project_id = _setup(tmp_path)
+    saved = _save(client, project_id, "alpha.jsonl", _jsonl("one", "two")).json()["data"]
+    other = _save(client, project_id, "beta.jsonl", _jsonl("three")).json()["data"]
+
+    project = client.get(f"/api/projects/{project_id}").json()["data"]
+    store = client.app.state.store
+    run = store.create_run(
+        project_id=project_id,
+        target_id=project["targets"][0]["id"],
+        taskset_path=saved["path"],
+    )
+    store.update_run(
+        run["id"],
+        status="finished",
+        summary_json=json.dumps({"total": 4, "passed": 3, "failed": 1}),
+    )
+
+    runs = client.get("/api/runs", params={"project_id": project_id}).json()["data"]
+    assert [item["id"] for item in runs] == [run["id"]]
+
+    filtered = client.get(
+        "/api/runs",
+        params={"project_id": project_id, "taskset": saved["path"]},
+    ).json()["data"]
+    assert [item["id"] for item in filtered] == [run["id"]]
+    assert client.get(
+        "/api/runs",
+        params={"project_id": project_id, "taskset": other["path"]},
+    ).json()["data"] == []
+
+    listing = {
+        item["name"]: item
+        for item in client.get(f"/api/projects/{project_id}/tasksets").json()["data"]["tasksets"]
+    }
+    assert listing["alpha.jsonl"]["run_count"] == 1
+    assert listing["alpha.jsonl"]["last_run"]["id"] == run["id"]
+    assert listing["alpha.jsonl"]["last_run"]["pass_rate"] == 0.75
+    assert listing["beta.jsonl"]["run_count"] == 0
+    assert listing["beta.jsonl"]["last_run"] is None
+
+    assert client.get("/api/runs", params={"project_id": "nope"}).status_code == 404
+
+
+def test_rename_taskset_keeps_run_history_linked(tmp_path: Path) -> None:
+    client, project_id = _setup(tmp_path)
+    saved = _save(client, project_id, "alpha.jsonl", _jsonl("one")).json()["data"]
+    project = client.get(f"/api/projects/{project_id}").json()["data"]
+    store = client.app.state.store
+    run = store.create_run(
+        project_id=project_id,
+        target_id=project["targets"][0]["id"],
+        taskset_path=saved["path"],
+    )
+
+    renamed = client.patch(
+        f"/api/projects/{project_id}/tasksets/alpha.jsonl",
+        json={"new_name": "gamma.jsonl"},
+    ).json()["data"]
+    assert store.get_run(run["id"])["taskset_path"] == renamed["path"]
+
+    listing = client.get(f"/api/projects/{project_id}/tasksets").json()["data"]["tasksets"]
+    assert listing[0]["name"] == "gamma.jsonl"
+    assert listing[0]["last_run"]["id"] == run["id"]
+
+
 def test_symlinked_taskset_is_hidden_and_rejected(tmp_path: Path) -> None:
     client, project_id = _setup(tmp_path)
     _save(client, project_id, "alpha.jsonl", _jsonl("one"))

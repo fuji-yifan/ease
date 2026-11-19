@@ -6,10 +6,10 @@ import time
 from pathlib import Path
 from typing import Any
 
-from evolva.project.manifest import ProjectSpec
 from evolva.project.verifier import evaluate_after_apply
 from evolva.project.writer import rollback_snapshot
 from evolva.web.store import Store
+from evolva.web.targets import spec_with_store_targets
 from evolva.web.worker import load_tasks
 
 
@@ -69,7 +69,7 @@ class ChangeEvalWorker:
             project = self.store.get_project(str(change["project_id"]))
             if project is None:
                 raise ValueError("项目不存在")
-            spec = ProjectSpec.from_file(project["manifest_path"])
+            spec = spec_with_store_targets(self.store, project)
             result = rollback_snapshot(
                 spec,
                 change,
@@ -108,7 +108,7 @@ class ChangeEvalWorker:
                 raise ValueError("变更关联的候选、运行或项目已不存在")
             if not run["report_path"]:
                 raise ValueError("运行还没有报告")
-            spec = ProjectSpec.from_file(project["manifest_path"])
+            spec = spec_with_store_targets(self.store, project)
             tasks = load_tasks(run["taskset_path"])
             report = json.loads(Path(run["report_path"]).read_text(encoding="utf-8"))
             target_name = str(report.get("target_name") or change.get("target_name") or "")

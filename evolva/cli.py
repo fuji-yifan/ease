@@ -571,8 +571,17 @@ def eval_cmd(args: argparse.Namespace) -> int:
         max_p95_ms=args.max_p95_ms,
         max_cost_usd=args.max_cost_usd,
         name=args.tasks.stem,
+        min_pass_rate=args.min_pass_rate,
+        tags=args.tag,
+        tag_mode=args.tag_mode,
     )
-    if args.baseline or args.min_score is not None or args.no_regression:
+    if (
+        args.baseline
+        or args.min_score is not None
+        or args.no_regression
+        or args.min_pass_rate is not None
+        or args.tag
+    ):
         print(render_gate(gate))
     return 0 if gate.ok else 1
 
@@ -665,9 +674,12 @@ def run_cmd(args: argparse.Namespace) -> int:
         min_score=args.min_score,
         no_regression=args.no_regression,
         name=Path(args.taskset).stem,
+        min_pass_rate=args.min_pass_rate,
+        tags=args.tag,
+        tag_mode=args.tag_mode,
     )
     payload = harness.report_payload(results, name=Path(args.taskset).stem)
-    payload["gate"] = {"ok": gate.ok, "messages": gate.messages, "regressions": gate.regressions}
+    payload["gate"] = gate.to_dict()
     out_dir.mkdir(parents=True, exist_ok=True)
     report_path = out_dir / f"{payload['name']}_{time.strftime('%Y%m%d_%H%M%S')}.json"
     tasks = [
@@ -1215,6 +1227,9 @@ def build_parser() -> argparse.ArgumentParser:
     eval_p.add_argument("--require-llm", action="store_true", help="Fail fast unless a live LLM provider is configured")
     eval_p.add_argument("--max-p95-ms", type=int, help="Fail when task p95 latency exceeds this threshold")
     eval_p.add_argument("--max-cost-usd", type=float, help="Fail when estimated aggregate model cost exceeds this threshold")
+    eval_p.add_argument("--min-pass-rate", type=float, help="Require passed/scored tasks to reach this rate")
+    eval_p.add_argument("--tag", action="append", help="Only gate tasks carrying this tag (repeatable)")
+    eval_p.add_argument("--tag-mode", choices=["any", "all"], default="any", help="How repeated --tag values combine")
     eval_p.set_defaults(func=eval_cmd)
 
     init_p = sub.add_parser("init", help="EASE: auto-detect a project directory and write a manifest")
@@ -1234,6 +1249,9 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--baseline", type=lambda s: Path(s), help="Baseline report for regression comparison")
     run_p.add_argument("--min-score", type=float, help="Require the average score to reach this value")
     run_p.add_argument("--no-regression", action="store_true", help="Fail if any baseline task regresses")
+    run_p.add_argument("--min-pass-rate", type=float, help="Require passed/scored tasks to reach this rate")
+    run_p.add_argument("--tag", action="append", help="Only gate tasks carrying this tag (repeatable)")
+    run_p.add_argument("--tag-mode", choices=["any", "all"], default="any", help="How repeated --tag values combine")
     run_p.add_argument("--json", action="store_true", help="Print the full report payload as JSON")
     run_p.set_defaults(func=run_cmd)
 

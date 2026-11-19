@@ -37,6 +37,14 @@ class _Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(data)
             return
+        if self.path == "/unauthorized":
+            data = json.dumps({"message": "请先登录"}, ensure_ascii=False).encode()
+            self.send_response(401)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         if self.path == "/headers":
             payload = {"answer": self.headers.get("X-Token", "")}
         elif self.path == "/inspect":
@@ -198,6 +206,23 @@ def test_headers_expand_environment(base_url, monkeypatch):
     )
 
     assert target.run(_request()).answer == "secret-token"
+
+
+def test_unauthorized_reply_carries_actionable_hint(base_url):
+    target = JsonHttpTarget(
+        base_url,
+        spec={"path": "/unauthorized"},
+        api_key_env="EASE_TEST_TOKEN",
+        max_retries=0,
+    )
+
+    with pytest.raises(TargetRequestError) as info:
+        target.run(_request())
+
+    assert "HTTP 401" in str(info.value)
+    assert "请先登录" in str(info.value)
+    assert info.value.code == "TARGET_HTTP_401"
+    assert "EASE_TEST_TOKEN" in info.value.hint
 
 
 def test_sse_stream_collects_answer_tools_and_usage(base_url):

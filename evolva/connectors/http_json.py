@@ -9,7 +9,7 @@ import urllib.request
 from typing import Any
 
 from evolva.connectors.base import Capabilities, Capability, RunRequest, TargetAdapter, Trajectory
-from evolva.connectors.http_openai import TargetRequestError
+from evolva.connectors.http_openai import TargetRequestError, request_error_hint
 
 _BLOCKED_HOSTS = {"169.254.169.254", "metadata.google.internal"}
 _ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
@@ -50,6 +50,7 @@ class JsonHttpTarget(TargetAdapter):
         self.session_mode = str(spec.get("session") or "none").lower()
         self.health_path = str(spec.get("health_path") or "")
         self.model = model
+        self.api_key_env = api_key_env
         self.api_key = api_key or (os.environ.get(api_key_env, "") if api_key_env else "")
         self.timeout_s = int(timeout_s)
         self.max_retries = max_retries
@@ -205,18 +206,40 @@ class JsonHttpTarget(TargetAdapter):
                 last_error = exc
                 if exc.code not in {429, 500, 502, 503, 504} or attempt >= self.max_retries:
                     detail = exc.read().decode("utf-8", errors="replace")[:500] if exc.fp else ""
-                    raise TargetRequestError(f"target returned HTTP {exc.code}: {detail}") from exc
+                    raise TargetRequestError(
+                        f"target returned HTTP {exc.code}: {detail}",
+                        code=f"TARGET_HTTP_{exc.code}",
+                        hint=request_error_hint(exc.code, self.api_key_env),
+                    ) from exc
             except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
                 last_error = exc
                 if attempt >= self.max_retries:
-                    raise TargetRequestError(f"target request failed: {exc}") from exc
+                    raise TargetRequestError(
+                        f"target request failed: {exc}",
+                        code="TARGET_UNREACHABLE",
+                        hint="无法连接接入目标，请确认服务已启动且地址、端口正确",
+                    ) from exc
             time.sleep(min(2 ** attempt, 4))
         raise TargetRequestError(f"target request failed: {last_error}")
 
     def _stream(self, body: bytes, *, timeout: int) -> list[str]:
         request = self._build_request(self.method, self.path, body)
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            return [line.decode("utf-8", errors="replace") for line in response]
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                return [line.decode("utf-8", errors="replace") for line in response]
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")[:500] if exc.fp else ""
+            raise TargetRequestError(
+                f"target returned HTTP {exc.code}: {detail}",
+                code=f"TARGET_HTTP_{exc.code}",
+                hint=request_error_hint(exc.code, self.api_key_env),
+            ) from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise TargetRequestError(
+                f"target request failed: {exc}",
+                code="TARGET_UNREACHABLE",
+                hint="无法连接接入目标，请确认服务已启动且地址、端口正确",
+            ) from exc
 
     def _request(self, method: str, path: str, body: bytes | None, *, timeout: int) -> tuple[bytes, dict[str, str]]:
         request = self._build_request(method, path, body)

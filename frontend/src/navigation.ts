@@ -10,7 +10,7 @@ export interface NavGroup {
   items: NavItem[];
 }
 
-export function buildNavGroups(experiencePath?: string): NavGroup[] {
+export function buildNavGroups(): NavGroup[] {
   return [
     {
       title: "工作台",
@@ -22,7 +22,7 @@ export function buildNavGroups(experiencePath?: string): NavGroup[] {
     {
       title: "知识库",
       items: [
-        { key: "experience", label: "经验库", icon: "experience", to: experiencePath || "/projects" },
+        { key: "experience", label: "经验库", icon: "experience", to: "/experience" },
       ],
     },
   ];

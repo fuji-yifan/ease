@@ -8,6 +8,20 @@ export interface Target {
   status: string;
 }
 
+export interface TargetInput {
+  name: string;
+  type: string;
+  config: Record<string, unknown>;
+}
+
+export interface TargetHealth {
+  target_id: string;
+  status: string;
+  healthy: boolean;
+  detail: string;
+  url: string;
+}
+
 export interface Project {
   id: string;
   name: string;
@@ -61,6 +75,7 @@ export interface Run {
   status: RunStatus;
   report_path: string;
   summary: RunSummary;
+  gate?: GateResult | Record<string, never>;
   error: string;
   created_at: string;
   started_at: string | null;
@@ -72,10 +87,79 @@ export interface RunSummary {
   passed?: number;
   failed?: number;
   skipped?: number;
+  scored?: number;
+  pass_rate?: number;
   avg_score?: number;
   p95_duration_ms?: number;
   estimated_cost_usd?: number;
+  dimensions?: Record<string, number>;
+  risk_vetoes?: number;
   [key: string]: unknown;
+}
+
+export interface GateConfig {
+  strict?: boolean | null;
+  min_pass_rate?: number | null;
+  min_score?: number | null;
+  max_p95_ms?: number | null;
+  max_cost_usd?: number | null;
+  no_regression?: boolean;
+  baseline?: string;
+  tags?: string[];
+  tag_mode?: "any" | "all";
+  risk_veto?: boolean;
+}
+
+export interface TasksetGate {
+  name: string;
+  path: string;
+  gate: GateConfig | null;
+  defaults: GateConfig;
+}
+
+export interface GateResult {
+  ok: boolean;
+  pass_rate?: number;
+  messages?: string[];
+  regressions?: string[];
+  thresholds?: Record<string, unknown>;
+  tags?: string[];
+  tag_mode?: string;
+  baseline?: string;
+}
+
+export interface Veto {
+  name: string;
+  dimension: string;
+  evidence?: string;
+}
+
+export type AttributionCategory =
+  | "dataset"
+  | "rubric"
+  | "model"
+  | "chain"
+  | "target_capability"
+  | "unknown";
+
+export interface Attribution {
+  category: AttributionCategory | "";
+  confidence: number;
+  rule: string;
+  reasons: string[];
+  signals: Record<string, unknown>;
+}
+
+export interface AttributionRun {
+  version: number;
+  summary: {
+    total: number;
+    failed: number;
+    skipped: number;
+    unknown: number;
+    by_category: Record<AttributionCategory, number>;
+  };
+  tasks: Record<string, Attribution>;
 }
 
 export interface RunEvent {
@@ -92,11 +176,20 @@ export interface TaskResult {
   skip_reason: string;
   checks: Record<string, boolean>;
   duration_ms: number;
+  tags?: string[];
+  model?: string;
+  usage?: Record<string, number>;
+  estimated_cost_usd?: number;
+  metrics?: Record<string, unknown>;
+  attribution?: Attribution;
   score_report: {
     score: number;
     passed: boolean;
     dimensions: Record<string, number>;
     checks: ScoreCheck[];
+    rubric?: Record<string, unknown>;
+    vetoes?: Veto[];
+    warnings?: string[];
   };
 }
 
@@ -124,6 +217,8 @@ export interface Report {
   };
   summary: RunSummary;
   tasks: Record<string, TaskResult>;
+  gate?: GateResult;
+  attribution?: AttributionRun;
 }
 
 export interface EvidenceRow {
@@ -180,13 +275,51 @@ export interface Verification {
 export interface ExperienceItem {
   id: number;
   project_id: string;
+  project_name?: string;
   fingerprint: string;
   category: string;
   title: string;
   lesson: string;
   evidence: unknown[];
   created_at: string;
+  scope: string;
+  kind: string;
+  status: string;
+  tags: string[];
+  confidence: number;
+  source_run_id: string | null;
+  source_candidate_id: string | null;
+  source_change_id: string | null;
+  applicability: string;
+  usage_count: number;
+  success_count: number;
+  updated_at: string;
   similarity?: number;
+  score?: number;
+}
+
+export interface ExperienceInput {
+  project_id: string;
+  title: string;
+  lesson: string;
+  category?: string;
+  kind?: string;
+  status?: string;
+  tags?: string[];
+  confidence?: number;
+  applicability?: string;
+}
+
+export interface ExperiencePatch {
+  title?: string;
+  lesson?: string;
+  category?: string;
+  kind?: string;
+  status?: string;
+  tags?: string[];
+  confidence?: number;
+  applicability?: string;
+  scope?: string;
 }
 
 export type CandidateStatus =
@@ -345,12 +478,24 @@ export interface TasksetSaveResult {
   count: number;
 }
 
+export interface TasksetLastRun {
+  id: string;
+  status: RunStatus;
+  created_at: string;
+  ended_at: string | null;
+  summary: RunSummary;
+  pass_rate: number | null;
+}
+
 export interface TasksetEntry {
   name: string;
   path: string;
   count: number;
   size_bytes: number;
   updated_at: string;
+  run_count?: number;
+  last_run?: TasksetLastRun | null;
+  gate?: GateConfig | null;
 }
 
 export interface TasksetListing {

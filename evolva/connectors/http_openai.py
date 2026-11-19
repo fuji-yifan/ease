@@ -16,6 +16,23 @@ _BLOCKED_HOSTS = {"169.254.169.254", "metadata.google.internal"}
 class TargetRequestError(RuntimeError):
     """Raised when the target cannot be reached or returns an unusable reply."""
 
+    def __init__(self, message: str, *, code: str = "", hint: str = ""):
+        super().__init__(message)
+        self.code = code
+        self.hint = hint
+
+
+def request_error_hint(status: int, api_key_env: str = "") -> str:
+    """Human-readable next step for common target HTTP failures."""
+    if status == 401:
+        source = f"（{api_key_env}）" if api_key_env else ""
+        return f"鉴权失败：接入目标拒绝了凭据{source}，请检查 token 是否过期"
+    if status == 403:
+        return "鉴权失败：凭据没有访问该接入目标的权限"
+    if status == 429:
+        return "接入目标正在限流，请稍后重试或降低评测并发"
+    return ""
+
 
 class OpenAIHttpTarget(TargetAdapter):
     """Adapter for an already-running OpenAI-compatible agent endpoint."""
@@ -36,6 +53,7 @@ class OpenAIHttpTarget(TargetAdapter):
         self.base_url = _normalize_base_url(base_url)
         _validate_url(self.base_url)
         self.model = model
+        self.api_key_env = api_key_env
         self.api_key = api_key or (os.environ.get(api_key_env, "") if api_key_env else "")
         self.timeout_s = timeout_s
         self.max_retries = max_retries
@@ -93,11 +111,19 @@ class OpenAIHttpTarget(TargetAdapter):
                 last_error = exc
                 if exc.code not in {429, 500, 502, 503, 504} or attempt >= self.max_retries:
                     detail = exc.read().decode("utf-8", errors="replace")[:500] if exc.fp else ""
-                    raise TargetRequestError(f"target returned HTTP {exc.code}: {detail}") from exc
+                    raise TargetRequestError(
+                        f"target returned HTTP {exc.code}: {detail}",
+                        code=f"TARGET_HTTP_{exc.code}",
+                        hint=request_error_hint(exc.code, self.api_key_env),
+                    ) from exc
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
                 last_error = exc
                 if attempt >= self.max_retries:
-                    raise TargetRequestError(f"target unreachable: {exc}") from exc
+                    raise TargetRequestError(
+                        f"target unreachable: {exc}",
+                        code="TARGET_UNREACHABLE",
+                        hint="无法连接接入目标，请确认服务已启动且地址、端口正确",
+                    ) from exc
             time.sleep(min(2 ** attempt, 4))
         raise TargetRequestError(f"target request failed: {last_error}")
 

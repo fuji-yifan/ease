@@ -698,6 +698,14 @@ select {
   color: var(--ease-muted);
 }
 
+/* Vuestic inputs default to inline-block and shrink-wrap their content, which
+   leaves short values in a narrow box and clips longer ones. Fields should own
+   the column width instead. */
+.field > .va-select,
+.field > .va-input-wrapper {
+  width: 100%;
+}
+
 .block-gap {
   margin-bottom: 16px;
 }
@@ -809,13 +817,22 @@ select {
   min-width: 560px;
 }
 
-/* With no rows there is nothing to scroll: let the empty state fit the card. */
+/* With no rows there is nothing to scroll: let the empty state fit the card.
+   Fixed layout + no data row makes every width-less column collapse to ~1px,
+   stacking the header labels on top of each other, so fall back to auto here. */
 .table-wrap .va-data-table__table:has(.va-data-table__table-td.no-data) {
   min-width: 0;
+  table-layout: auto;
 }
 
 .ease-table {
   font-size: 14px;
+}
+
+/* Result table: keep the reason column readable and let the wrapper scroll
+   horizontally instead of collapsing cells into one character per line. */
+.results-table .va-data-table__table {
+  min-width: 740px;
 }
 
 /* Vuestic forces nowrap on the whole table, so long paths blow the table past
@@ -1258,6 +1275,8 @@ select {
 
 .va-select-dropdown__options-wrapper {
   background: transparent !important;
+  /* Vuestic caps the list at 256px, which hides most options in longer lists. */
+  max-height: min(360px, 50vh) !important;
 }
 
 .va-select-option-list {

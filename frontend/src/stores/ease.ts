@@ -10,6 +10,24 @@ const PROJECT_TASKSETS_KEY = "ease.projectTasksets";
 const PROJECT_KEY = "ease.lastProject";
 const LEGACY_PROJECT_KEY = "agentclinic.lastProject";
 
+// The browser may be opened before the API is ready (start scripts launch both
+// together). Retry the first load briefly instead of leaving the list empty
+// until the user refreshes the page.
+const LOAD_RETRY_DELAYS = [500, 1000, 2000, 3000, 4000];
+
+let loadingProjects: Promise<void> | null = null;
+
+async function fetchProjects(retries: number): Promise<Project[]> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await listProjects();
+    } catch (error) {
+      if (attempt >= retries) throw error;
+      await new Promise((resolve) => setTimeout(resolve, LOAD_RETRY_DELAYS[attempt] ?? 4000));
+    }
+  }
+}
+
 function readTasksetMap(): Record<string, string> {
   const raw = readPref(PROJECT_TASKSETS_KEY, PROJECT_TASKSETS_KEY);
   if (!raw) return {};
@@ -34,14 +52,19 @@ export const useEaseStore = defineStore("ease", {
   },
   actions: {
     async loadProjects(force = false) {
-      if (this.loading) return;
       if (!force && this.projects.length) return;
+      if (loadingProjects) return loadingProjects;
       this.loading = true;
-      try {
-        this.projects = await listProjects();
-      } finally {
-        this.loading = false;
-      }
+      const retries = this.projects.length ? 0 : LOAD_RETRY_DELAYS.length;
+      loadingProjects = (async () => {
+        try {
+          this.projects = await fetchProjects(retries);
+        } finally {
+          this.loading = false;
+          loadingProjects = null;
+        }
+      })();
+      return loadingProjects;
     },
     rememberTaskset(path: string) {
       this.taskset = path;

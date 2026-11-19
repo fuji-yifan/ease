@@ -27,9 +27,12 @@ export const router = createRouter({
     },
     {
       path: "/projects/:id/experience",
+      redirect: (to) => ({ path: "/experience", query: { project_id: String(to.params.id) } }),
+    },
+    {
+      path: "/experience",
       name: "experience",
       component: ExperienceView,
-      props: true,
       meta: { title: "经验库", nav: "experience" },
     },
     {

@@ -19,11 +19,7 @@ const crumbs = computed<Crumb[]>(() => {
     case "project":
       return [{ label: "项目", to: "/projects" }, { label: "项目详情" }];
     case "experience":
-      return [
-        { label: "项目", to: "/projects" },
-        { label: "项目详情", to: `/projects/${id}` },
-        { label: "经验库" },
-      ];
+      return [{ label: "经验库" }];
     case "changes":
       return [
         { label: "项目", to: "/projects" },

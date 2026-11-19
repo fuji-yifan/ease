@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Any
 
 from evolva.project.advisor import build_suggestions, load_suggestions, write_suggestions
-from evolva.project.manifest import ProjectSpec
 from evolva.project.outbox import export_candidate as export_candidate_to_outbox
 from evolva.project.scanner import is_writeback_supported
 from evolva.project.verifier import verify_candidate as verify_candidate_shadow
@@ -21,6 +20,7 @@ from evolva.project.writer import (
 )
 from evolva.storage import file_lock
 from evolva.web.store import Store
+from evolva.web.targets import spec_with_store_targets
 from evolva.web.worker import load_tasks
 
 
@@ -49,7 +49,7 @@ def suggestions_for_run(store: Store, run: dict[str, Any], *, refresh: bool = Fa
     project = store.get_project(str(run["project_id"]))
     if project is None:
         raise ValueError(f"project not found: {run['project_id']}")
-    spec = ProjectSpec.from_file(project["manifest_path"])
+    spec = spec_with_store_targets(store, project)
     tasks = load_tasks(run["taskset_path"])
     report = json.loads(Path(report_path).read_text(encoding="utf-8"))
     items = write_suggestions(report_path, report, spec=spec, tasks=tasks)
@@ -73,7 +73,7 @@ def verify_candidate_by_id(
     project = store.get_project(str(candidate["project_id"]))
     if run is None or project is None:
         raise ValueError("candidate has no run or project")
-    spec = ProjectSpec.from_file(project["manifest_path"])
+    spec = spec_with_store_targets(store, project)
     tasks = load_tasks(run["taskset_path"])
     report = json.loads(Path(run["report_path"]).read_text(encoding="utf-8"))
     target_name = str(report.get("target_name") or "")
@@ -97,7 +97,13 @@ def verify_candidate_by_id(
             {"candidate_id": candidate_id, "status": result.get("status"), "ok": bool(result.get("ok"))},
         )
         if result.get("ok"):
-            store.add_experience(project_id=str(project["id"]), candidate=candidate, verification=result)
+            store.add_experience(
+                project_id=str(project["id"]),
+                candidate=candidate,
+                verification=result,
+                source_run_id=str(candidate.get("run_id") or ""),
+                source_candidate_id=candidate_id,
+            )
     return {"candidate": store.get_candidate(candidate_id), "verification": result}
 
 
@@ -115,6 +121,8 @@ def export_candidate_by_id(store: Store, clinic_home: str | Path, candidate_id: 
         project_id=str(project["id"]),
         candidate=candidate,
         verification=candidate.get("verification"),
+        source_run_id=str(candidate.get("run_id") or ""),
+        source_candidate_id=candidate_id,
     )
     return result
 
@@ -139,7 +147,7 @@ def ensure_candidate_hashes(
     report_path = str(run.get("report_path") or "")
     if not report_path:
         raise WriteBackError("STALE_CANDIDATE", "运行还没有报告，无法重新生成候选")
-    spec = ProjectSpec.from_file(project["manifest_path"])
+    spec = spec_with_store_targets(store, project)
     tasks = load_tasks(run["taskset_path"])
     report = json.loads(Path(report_path).read_text(encoding="utf-8"))
     items = build_suggestions(report, spec=spec, tasks=tasks)
@@ -187,7 +195,7 @@ def apply_candidate_by_id(
             raise WriteBackError("APPLY_IN_PROGRESS", "候选正在被写回")
 
         try:
-            spec = ProjectSpec.from_file(project["manifest_path"])
+            spec = spec_with_store_targets(store, project)
             plan = build_apply_plan(spec, candidate)
         except WriteBackError:
             store.finish_candidate_apply(candidate_id, "verified")
@@ -295,7 +303,7 @@ def rollback_change_by_id(
             raise KeyError(change_id)
         if change["status"] not in {"applied", "conflict"}:
             raise WriteBackError("ROLLBACK_NOT_APPLIED", f"当前状态不可回滚：{change['status']}")
-        spec = ProjectSpec.from_file(project["manifest_path"])
+        spec = spec_with_store_targets(store, project)
         try:
             result = rollback_snapshot(
                 spec,
@@ -413,6 +421,11 @@ def experience_ablation(store: Store, run_id: str, *, max_tasks: int = 3) -> dic
             if extra
             else without
         )
+        if extra and lessons:
+            store.record_experience_usage(
+                [int(item["id"]) for item in lessons],
+                success=bool(with_exp.get("verification", {}).get("ok")),
+            )
         rows.append(
             {
                 "candidate_id": candidate["id"],

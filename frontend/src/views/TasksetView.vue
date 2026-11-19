@@ -5,20 +5,37 @@ import { useRoute, useRouter } from "vue-router";
 import AppEmptyState from "../components/AppEmptyState.vue";
 import AppIcon from "../components/AppIcon.vue";
 import AppPageHeader from "../components/AppPageHeader.vue";
+import LoadErrorState from "../components/LoadErrorState.vue";
 import StatusChip from "../components/StatusChip.vue";
 import { useAppToast } from "../composables/useAppToast";
 import {
   createRun,
   deleteTaskset,
+  deleteTasksetGate,
   errorMessage,
   generateTaskset,
+  getTasksetGate,
+  listRuns,
   listTasksets,
   previewTaskset,
+  putTasksetGate,
   renameTaskset,
   saveTaskset,
 } from "../api";
 import { useEaseStore } from "../stores/ease";
-import type { TasksetDraft, TasksetEntry, TasksetPreview } from "../types";
+import type {
+  GateConfig,
+  Run,
+  RunSummary,
+  TasksetDraft,
+  TasksetEntry,
+  TasksetGate,
+  TasksetLastRun,
+  TasksetPreview,
+} from "../types";
+import { formatDateShort, formatDateTime } from "../utils/datetime";
+
+type ChipTone = "primary" | "success" | "warning" | "danger" | "info" | "secondary";
 
 const store = useEaseStore();
 const route = useRoute();
@@ -26,13 +43,18 @@ const router = useRouter();
 const toast = useAppToast();
 
 const projectId = ref("");
+const projectsError = ref("");
 const tasksets = ref<TasksetEntry[]>([]);
 const selectedPath = ref("");
 const listLoading = ref(false);
 const previewLoading = ref(false);
+const runsLoading = ref(false);
 const preview = ref<TasksetPreview | null>(null);
+const recentRuns = ref<Run[]>([]);
 const starting = ref(false);
 const form = reactive({ target: "" });
+const listQuery = ref("");
+const taskQuery = ref("");
 
 const genVisible = ref(false);
 const genLoading = ref(false);
@@ -53,22 +75,49 @@ const deleteOpen = ref(false);
 const deleteTarget = ref<TasksetEntry | null>(null);
 const deleteBusy = ref(false);
 
+const gateLoading = ref(false);
+const gateSaving = ref(false);
+const gateConfigured = ref(false);
+const gateError = ref("");
+const gateForm = reactive({
+  minPassRate: "",
+  minScore: "",
+  maxP95Ms: "",
+  maxCostUsd: "",
+  noRegression: false,
+  baseline: "",
+  tags: "",
+  tagMode: "any" as "any" | "all",
+  riskVeto: true,
+});
+
 const selectedProject = computed(() => store.projectById(projectId.value) ?? null);
 const selectedEntry = computed(
   () => tasksets.value.find((item) => item.path === selectedPath.value) ?? null,
 );
 
+const filteredTasksets = computed(() => {
+  const query = listQuery.value.trim().toLowerCase();
+  if (!query) return tasksets.value;
+  return tasksets.value.filter((item) => item.name.toLowerCase().includes(query));
+});
+
+const filteredTasks = computed(() => {
+  const tasks = preview.value?.tasks ?? [];
+  const query = taskQuery.value.trim().toLowerCase();
+  if (!query) return tasks;
+  return tasks.filter((task) =>
+    [String(task.id ?? ""), String(task.input ?? ""), JSON.stringify(task.turns ?? [])]
+      .join(" ")
+      .toLowerCase()
+      .includes(query),
+  );
+});
+
 const taskColumns = [
   { key: "id", label: "ID", width: 130 },
   { key: "input", label: "输入" },
   { key: "assertions", label: "断言" },
-];
-
-const tasksetColumns = [
-  { key: "name", label: "任务集" },
-  { key: "count", label: "任务数", width: 90, thAlign: "right" as const, tdAlign: "right" as const },
-  { key: "updated_at", label: "更新时间", width: 180 },
-  { key: "actions", label: "操作", width: 240, thAlign: "right" as const, tdAlign: "right" as const },
 ];
 
 const modeOptions = [
@@ -77,12 +126,36 @@ const modeOptions = [
   { text: "仅 LLM", value: "llm" },
 ];
 
+const STATUS_LABELS: Record<string, string> = {
+  queued: "排队中",
+  preparing: "准备中",
+  running: "运行中",
+  finished: "已完成",
+  error: "失败",
+  cancelled: "已取消",
+};
+
 onMounted(async () => {
+  await loadProjects();
+  await selectDefaultProject();
+});
+
+async function loadProjects(force = false) {
   try {
-    await store.loadProjects();
+    await store.loadProjects(force);
+    projectsError.value = "";
   } catch (error) {
-    toast.error(errorMessage(error));
+    projectsError.value = errorMessage(error);
+    toast.error(projectsError.value);
   }
+}
+
+async function retryProjects() {
+  await loadProjects(true);
+  await selectDefaultProject();
+}
+
+async function selectDefaultProject() {
   const fromQuery = typeof route.query.project === "string" ? route.query.project : "";
   const preferred = [fromQuery, store.lastProjectId].find(
     (id) => id && store.projectById(id),
@@ -93,7 +166,7 @@ onMounted(async () => {
     form.target = selectedProject.value?.targets[0]?.name ?? "";
     await loadTasksets();
   }
-});
+}
 
 function onProjectChange(value: string) {
   projectId.value = value;
@@ -101,6 +174,9 @@ function onProjectChange(value: string) {
   form.target = selectedProject.value?.targets[0]?.name ?? "";
   selectedPath.value = "";
   preview.value = null;
+  recentRuns.value = [];
+  listQuery.value = "";
+  taskQuery.value = "";
   if (value) loadTasksets();
 }
 
@@ -110,6 +186,7 @@ async function loadTasksets(preferredPath = "") {
     tasksets.value = [];
     selectedPath.value = "";
     preview.value = null;
+    recentRuns.value = [];
     return;
   }
   listLoading.value = true;
@@ -129,22 +206,142 @@ async function loadTasksets(preferredPath = "") {
 
 async function selectTaskset(path: string) {
   selectedPath.value = path;
+  taskQuery.value = "";
   if (!path) {
     preview.value = null;
+    recentRuns.value = [];
+    resetGateForm();
     return;
   }
-  store.rememberProjectTaskset(projectId.value, path);
+  const project = projectId.value;
+  const name = path.split(/[\\/]/).pop() ?? "";
+  store.rememberProjectTaskset(project, path);
   previewLoading.value = true;
-  try {
-    preview.value = await previewTaskset(path);
+  runsLoading.value = true;
+  gateLoading.value = true;
+  const [previewResult, runsResult, gateResult] = await Promise.allSettled([
+    previewTaskset(path),
+    listRuns({ project_id: project, taskset: path, limit: 8 }),
+    getTasksetGate(project, name),
+  ]);
+  if (selectedPath.value !== path || projectId.value !== project) return;
+  if (previewResult.status === "fulfilled") {
+    preview.value = previewResult.value;
     if (preview.value.errors.length) {
       toast.warning(`有 ${preview.value.errors.length} 行无法解析`);
     }
-  } catch (error) {
+  } else {
     preview.value = null;
+    toast.error(errorMessage(previewResult.reason));
+  }
+  recentRuns.value = runsResult.status === "fulfilled" ? runsResult.value : [];
+  if (gateResult.status === "fulfilled") {
+    applyGate(gateResult.value);
+  } else {
+    resetGateForm();
+    gateError.value = errorMessage(gateResult.reason);
+  }
+  previewLoading.value = false;
+  runsLoading.value = false;
+  gateLoading.value = false;
+}
+
+function resetGateForm() {
+  gateConfigured.value = false;
+  gateError.value = "";
+  gateForm.minPassRate = "";
+  gateForm.minScore = "";
+  gateForm.maxP95Ms = "";
+  gateForm.maxCostUsd = "";
+  gateForm.noRegression = false;
+  gateForm.baseline = "";
+  gateForm.tags = "";
+  gateForm.tagMode = "any";
+  gateForm.riskVeto = true;
+}
+
+function applyGate(result: TasksetGate) {
+  gateError.value = "";
+  const gate = result.gate;
+  gateConfigured.value = Boolean(gate);
+  gateForm.minPassRate = gate?.min_pass_rate == null ? "" : String(gate.min_pass_rate);
+  gateForm.minScore = gate?.min_score == null ? "" : String(gate.min_score);
+  gateForm.maxP95Ms = gate?.max_p95_ms == null ? "" : String(gate.max_p95_ms);
+  gateForm.maxCostUsd = gate?.max_cost_usd == null ? "" : String(gate.max_cost_usd);
+  gateForm.noRegression = Boolean(gate?.no_regression);
+  gateForm.baseline = gate?.baseline ?? "";
+  gateForm.tags = (gate?.tags ?? []).join(", ");
+  gateForm.tagMode = gate?.tag_mode === "all" ? "all" : "any";
+  gateForm.riskVeto = gate?.risk_veto !== false;
+}
+
+function numericOrNull(raw: string, label: string): number | null | undefined {
+  const text = raw.trim();
+  if (!text) return null;
+  const value = Number(text);
+  if (!Number.isFinite(value)) {
+    toast.warning(`${label} 需要填数字`);
+    return undefined;
+  }
+  return value;
+}
+
+function buildGate(): GateConfig | null {
+  const minPassRate = numericOrNull(gateForm.minPassRate, "最低通过率");
+  const minScore = numericOrNull(gateForm.minScore, "最低平均分");
+  const maxP95 = numericOrNull(gateForm.maxP95Ms, "p95 上限");
+  const maxCost = numericOrNull(gateForm.maxCostUsd, "成本上限");
+  if ([minPassRate, minScore, maxP95, maxCost].some((value) => value === undefined)) return null;
+  return {
+    strict: null,
+    min_pass_rate: minPassRate,
+    min_score: minScore,
+    max_p95_ms: maxP95 == null ? null : Math.round(maxP95),
+    max_cost_usd: maxCost,
+    no_regression: gateForm.noRegression,
+    baseline: gateForm.baseline.trim(),
+    tags: gateForm.tags
+      .split(/[,，]/)
+      .map((item) => item.trim())
+      .filter(Boolean),
+    tag_mode: gateForm.tagMode,
+    risk_veto: gateForm.riskVeto,
+  };
+}
+
+async function saveGate() {
+  const entry = selectedEntry.value;
+  if (!entry) return;
+  const gate = buildGate();
+  if (!gate) return;
+  gateSaving.value = true;
+  try {
+    const result = await putTasksetGate(projectId.value, entry.name, gate);
+    applyGate(result);
+    const target = tasksets.value.find((item) => item.path === entry.path);
+    if (target) target.gate = result.gate;
+    toast.success(result.gate ? "评测目标已保存" : "评测目标已清空");
+  } catch (error) {
     toast.error(errorMessage(error));
   } finally {
-    previewLoading.value = false;
+    gateSaving.value = false;
+  }
+}
+
+async function clearGate() {
+  const entry = selectedEntry.value;
+  if (!entry) return;
+  gateSaving.value = true;
+  try {
+    await deleteTasksetGate(projectId.value, entry.name);
+    resetGateForm();
+    const target = tasksets.value.find((item) => item.path === entry.path);
+    if (target) target.gate = null;
+    toast.success("评测目标已清空");
+  } catch (error) {
+    toast.error(errorMessage(error));
+  } finally {
+    gateSaving.value = false;
   }
 }
 
@@ -262,6 +459,11 @@ async function confirmDelete() {
   }
 }
 
+function openLastRun() {
+  const id = selectedEntry.value?.last_run?.id;
+  if (id) router.push(`/runs/${id}`);
+}
+
 async function startRun() {
   const entry = selectedEntry.value;
   if (!entry || !selectedProject.value || !form.target) {
@@ -284,9 +486,48 @@ async function startRun() {
   }
 }
 
-function formatTime(value: string): string {
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
+function displayName(name: string): string {
+  return name.replace(/\.jsonl$/i, "");
+}
+
+function summaryPassRate(summary: RunSummary | undefined): number | null {
+  const total = summary?.total ?? 0;
+  if (!total) return null;
+  return (summary?.passed ?? 0) / total;
+}
+
+function toneFor(status: string, rate: number | null): ChipTone {
+  if (status === "error") return "danger";
+  if (status === "cancelled") return "secondary";
+  if (status !== "finished") return "info";
+  if (rate === null) return "secondary";
+  if (rate >= 0.9) return "success";
+  if (rate >= 0.6) return "warning";
+  return "danger";
+}
+
+function percent(rate: number | null): string {
+  return rate === null ? "未运行" : `${Math.round(rate * 100)}%`;
+}
+
+function lastRunLabel(last: TasksetLastRun | null | undefined): string {
+  if (!last) return "未运行";
+  if (last.status === "finished") return `${percent(last.pass_rate)} 通过`;
+  return STATUS_LABELS[last.status] ?? last.status;
+}
+
+function lastRunTone(last: TasksetLastRun | null | undefined): ChipTone {
+  if (!last) return "secondary";
+  return toneFor(last.status, last.pass_rate);
+}
+
+function runLabel(run: Run): string {
+  if (run.status === "finished") return `${percent(summaryPassRate(run.summary))} 通过`;
+  return STATUS_LABELS[run.status] ?? run.status;
+}
+
+function runTone(run: Run): ChipTone {
+  return toneFor(run.status, summaryPassRate(run.summary));
 }
 
 function assertionSummary(task: Record<string, unknown>): string {
@@ -315,7 +556,7 @@ function inputPreview(task: Record<string, unknown>): string {
 <template>
   <AppPageHeader
     title="任务集"
-    subtitle="按项目维护多个任务集：选择、预览、重命名或删除，然后直接开始评测。"
+    subtitle="按项目维护任务集：左侧切换，右侧查看任务、最近运行，并直接开始评测。"
   >
     <template #actions>
       <VaButton class="ease-btn-primary" :disabled="!store.projects.length" @click="openGenerator">
@@ -326,7 +567,15 @@ function inputPreview(task: Record<string, unknown>): string {
   </AppPageHeader>
 
   <div v-if="!store.projects.length" class="panel">
+    <LoadErrorState
+      v-if="projectsError"
+      :message="projectsError"
+      title="项目列表加载失败"
+      :loading="store.loading"
+      @retry="retryProjects"
+    />
     <AppEmptyState
+      v-else
       icon="projects"
       title="还没有接入项目"
       description="任务集按项目归档，请先在「项目」页接入一个本地 agent 项目。"
@@ -337,150 +586,284 @@ function inputPreview(task: Record<string, unknown>): string {
     </AppEmptyState>
   </div>
 
-  <template v-else>
-    <div class="panel">
-      <div class="taskset-toolbar">
-        <label class="field field--project">
-          <span class="field__label">项目</span>
-          <VaSelect
-            v-model="projectId"
-            :options="store.projects"
-            text-by="name"
-            value-by="id"
-            placeholder="选择项目"
-            @update:model-value="onProjectChange"
-          />
-        </label>
-        <div class="toolbar-actions">
-          <VaButton
-            preset="secondary"
-            class="ease-btn-outline"
-            :loading="listLoading"
-            :disabled="!projectId"
-            @click="loadTasksets()"
-          >
-            <AppIcon name="refresh" :size="16" />
-            刷新
-          </VaButton>
-        </div>
+  <div v-else class="panel taskset-shell">
+    <div class="taskset-toolbar">
+      <label class="field field--project">
+        <span class="field__label">项目</span>
+        <VaSelect
+          v-model="projectId"
+          :options="store.projects"
+          text-by="name"
+          value-by="id"
+          placeholder="选择项目"
+          @update:model-value="onProjectChange"
+        />
+      </label>
+      <div class="toolbar-actions">
+        <VaButton
+          preset="secondary"
+          class="ease-btn-outline"
+          :loading="listLoading"
+          :disabled="!projectId"
+          @click="loadTasksets()"
+        >
+          <AppIcon name="refresh" :size="16" />
+          刷新
+        </VaButton>
       </div>
-      <p v-if="selectedEntry" class="muted path-line">
-        当前任务集 · <span class="mono">{{ selectedEntry.path }}</span>
-      </p>
     </div>
 
     <VaInnerLoading :loading="listLoading">
-      <div class="panel">
-        <h2 class="panel-title">任务集库</h2>
-        <AppEmptyState
-          v-if="!tasksets.length"
-          icon="tasksets"
-          title="这个项目还没有任务集"
-          description="生成一份任务集，或把已有任务集保存到该项目后，就能在这里选择并复用。"
-        >
-          <template #actions>
-            <VaButton class="ease-btn-primary" @click="openGenerator">
-              <AppIcon name="plus" :size="16" />
-              生成任务集
-            </VaButton>
-          </template>
-        </AppEmptyState>
+      <div class="taskset-layout">
+        <aside class="taskset-list" aria-label="任务集列表">
+          <VaInput v-model="listQuery" placeholder="搜索任务集" clearable class="list-search" />
+          <p v-if="!tasksets.length" class="list-hint muted">这个项目还没有任务集</p>
+          <p v-else-if="!filteredTasksets.length" class="list-hint muted">没有匹配的任务集</p>
+          <div class="taskset-items">
+            <button
+              v-for="entry in filteredTasksets"
+              :key="entry.path"
+              type="button"
+              class="taskset-item"
+              :class="{ 'taskset-item--active': entry.path === selectedPath }"
+              @click="selectTaskset(entry.path)"
+            >
+              <span class="item-name mono" :title="entry.name">{{ displayName(entry.name) }}</span>
+              <span class="item-meta">
+                <span>{{ entry.count }} 条</span>
+                <StatusChip v-if="entry.gate" label="有目标" tone="info" />
+                <StatusChip :label="lastRunLabel(entry.last_run)" :tone="lastRunTone(entry.last_run)" />
+                <span class="item-time">{{ formatDateShort(entry.updated_at) }}</span>
+              </span>
+            </button>
+          </div>
+        </aside>
 
-        <div v-else class="table-wrap">
-          <VaDataTable class="ease-table" :items="tasksets" :columns="tasksetColumns" hoverable>
-            <template #cell(name)="{ rowData }">
-              <div class="name-cell">
-                <span class="mono">{{ rowData.name }}</span>
-                <StatusChip v-if="rowData.path === selectedPath" label="当前" tone="success" />
+        <section class="taskset-detail">
+          <template v-if="selectedEntry">
+            <header class="detail-head">
+              <div class="detail-heading">
+                <h2 class="detail-title mono" :title="selectedEntry.name">
+                  {{ displayName(selectedEntry.name) }}
+                </h2>
+                <div class="meta-row">
+                  <span>{{ selectedEntry.count }} 条任务</span>
+                  <span v-if="selectedEntry.run_count">已运行 {{ selectedEntry.run_count }} 次</span>
+                  <span>更新于 {{ formatDateTime(selectedEntry.updated_at) }}</span>
+                </div>
               </div>
-            </template>
-            <template #cell(count)="{ rowData }">{{ rowData.count }}</template>
-            <template #cell(updated_at)="{ rowData }">{{ formatTime(rowData.updated_at) }}</template>
-            <template #cell(actions)="{ rowData }">
-              <div class="row-actions">
-                <VaButton
-                  size="small"
-                  preset="plain"
-                  class="ease-btn-text"
-                  :loading="previewLoading && rowData.path === selectedPath"
-                  @click="selectTaskset(rowData.path)"
-                >
-                  预览
-                </VaButton>
-                <VaButton size="small" preset="plain" class="ease-btn-text" @click="openRename(rowData)">
+              <div class="detail-actions">
+                <VaButton preset="plain" class="ease-btn-text" @click="openRename(selectedEntry)">
                   重命名
                 </VaButton>
-                <VaButton size="small" preset="plain" class="ease-btn-text ease-btn-danger" @click="openDelete(rowData)">
+                <VaButton
+                  preset="plain"
+                  class="ease-btn-text ease-btn-danger"
+                  @click="openDelete(selectedEntry)"
+                >
                   删除
                 </VaButton>
               </div>
+            </header>
+
+            <div class="run-bar">
+              <label class="field run-target">
+                <span class="field__label">接入目标</span>
+                <VaSelect
+                  v-model="form.target"
+                  :options="selectedProject?.targets ?? []"
+                  text-by="name"
+                  value-by="name"
+                  placeholder="选择 target"
+                  :disabled="!selectedProject"
+                />
+              </label>
+              <VaButton
+                class="ease-btn-primary"
+                :loading="starting"
+                :disabled="!preview?.count || !form.target || previewLoading"
+                @click="startRun"
+              >
+                <AppIcon name="play" :size="16" />
+                开始评测
+              </VaButton>
+              <VaButton
+                v-if="selectedEntry.last_run"
+                preset="secondary"
+                class="ease-btn-outline"
+                @click="openLastRun"
+              >
+                查看最近运行
+              </VaButton>
+            </div>
+
+            <section class="detail-section">
+              <div class="section-head">
+                <h3 class="section-title">
+                  评测目标 / CI 门禁
+                  <span class="muted">{{ gateConfigured ? "已设置" : "未设置" }}</span>
+                </h3>
+                <span class="muted section-meta">每次评测后自动给出 PASS / FAIL</span>
+              </div>
+              <VaAlert v-if="gateError" color="danger" border="left" :title="gateError" class="block-gap" />
+              <VaInnerLoading :loading="gateLoading">
+                <p v-if="!gateConfigured" class="muted gate-hint">
+                  未设置目标：仍可手动评测，运行结果不产生门禁判决。
+                </p>
+                <div class="gate-grid">
+                  <label class="field">
+                    <span class="field__label">最低通过率</span>
+                    <VaInput v-model="gateForm.minPassRate" placeholder="例如 0.9" clearable />
+                  </label>
+                  <label class="field">
+                    <span class="field__label">最低平均分</span>
+                    <VaInput v-model="gateForm.minScore" placeholder="例如 0.75" clearable />
+                  </label>
+                  <label class="field">
+                    <span class="field__label">p95 耗时上限 (ms)</span>
+                    <VaInput v-model="gateForm.maxP95Ms" placeholder="例如 8000" clearable />
+                  </label>
+                  <label class="field">
+                    <span class="field__label">成本上限 (USD)</span>
+                    <VaInput v-model="gateForm.maxCostUsd" placeholder="例如 0.05" clearable />
+                  </label>
+                  <label class="field">
+                    <span class="field__label">只检查这些标签（逗号分隔）</span>
+                    <VaInput v-model="gateForm.tags" placeholder="例如 regression, core" clearable />
+                  </label>
+                  <label class="field">
+                    <span class="field__label">标签匹配方式</span>
+                    <VaSelect
+                      v-model="gateForm.tagMode"
+                      :options="[
+                        { text: '命中任一（any）', value: 'any' },
+                        { text: '全部命中（all）', value: 'all' },
+                      ]"
+                    />
+                  </label>
+                  <label class="field">
+                    <span class="field__label">对比基线（留空取上次运行）</span>
+                    <VaInput v-model="gateForm.baseline" placeholder="baseline.json" clearable />
+                  </label>
+                  <div class="gate-checks">
+                    <VaCheckbox v-model="gateForm.noRegression" label="无回归（对比基线）" />
+                    <VaCheckbox v-model="gateForm.riskVeto" label="风险否决（安全维度失败直接 FAIL）" />
+                  </div>
+                </div>
+                <div class="gate-actions">
+                  <VaButton class="ease-btn-primary" :loading="gateSaving" @click="saveGate">
+                    保存目标
+                  </VaButton>
+                  <VaButton
+                    preset="secondary"
+                    class="ease-btn-outline"
+                    :disabled="gateSaving || !gateConfigured"
+                    @click="clearGate"
+                  >
+                    清空目标
+                  </VaButton>
+                </div>
+              </VaInnerLoading>
+            </section>
+
+            <section class="detail-section">
+              <div class="section-head">
+                <h3 class="section-title">
+                  任务清单
+                  <span class="muted">
+                    ({{ filteredTasks.length }}/{{ preview?.count ?? selectedEntry.count }})
+                  </span>
+                </h3>
+                <VaInput
+                  v-model="taskQuery"
+                  placeholder="搜索 ID 或输入"
+                  clearable
+                  class="section-search"
+                />
+              </div>
+
+              <VaAlert
+                v-if="preview?.errors.length"
+                color="danger"
+                border="left"
+                :title="`${preview.errors.length} 行解析失败`"
+                class="block-gap"
+              >
+                <div v-for="item in preview.errors" :key="item.line" class="mono">
+                  第 {{ item.line }} 行：{{ item.error }}
+                </div>
+              </VaAlert>
+
+              <VaInnerLoading :loading="previewLoading">
+                <div v-if="filteredTasks.length" class="table-wrap task-table-wrap">
+                  <VaDataTable class="ease-table" :items="filteredTasks" :columns="taskColumns" hoverable>
+                    <template #cell(id)="{ rowData }">
+                      <span class="mono">{{ rowData.id ?? "unnamed" }}</span>
+                    </template>
+                    <template #cell(input)="{ rowData }">
+                      <div>{{ inputPreview(rowData) }}</div>
+                      <div class="cell-sub mono">{{ assertionSummary(rowData) }}</div>
+                    </template>
+                    <template #cell(assertions)="{ rowData }">
+                      <span class="mono muted">{{ assertionSummary(rowData) }}</span>
+                    </template>
+                  </VaDataTable>
+                </div>
+                <p v-else-if="!previewLoading" class="muted">
+                  {{ taskQuery ? "没有匹配的任务。" : "这个任务集没有可解析的任务。" }}
+                </p>
+              </VaInnerLoading>
+            </section>
+
+            <section class="detail-section">
+              <div class="section-head">
+                <h3 class="section-title">最近运行</h3>
+                <span class="muted section-meta">{{ recentRuns.length }} 条</span>
+              </div>
+              <VaInnerLoading :loading="runsLoading">
+                <div v-if="recentRuns.length" class="run-list">
+                  <button
+                    v-for="run in recentRuns"
+                    :key="run.id"
+                    type="button"
+                    class="run-row"
+                    :title="`打开 ${run.id}`"
+                    @click="router.push(`/runs/${run.id}`)"
+                  >
+                    <span class="run-time">{{ formatDateTime(run.created_at) }}</span>
+                    <span class="mono run-id">{{ run.id }}</span>
+                    <StatusChip :label="runLabel(run)" :tone="runTone(run)" />
+                  </button>
+                </div>
+                <p v-else-if="!runsLoading" class="muted">这个任务集还没有运行记录。</p>
+              </VaInnerLoading>
+            </section>
+          </template>
+
+          <AppEmptyState
+            v-else-if="!tasksets.length"
+            icon="tasksets"
+            title="这个项目还没有任务集"
+            description="生成一份任务集，或把已有任务集保存到该项目后，就能在这里选择并复用。"
+          >
+            <template #actions>
+              <VaButton class="ease-btn-primary" @click="openGenerator">
+                <AppIcon name="plus" :size="16" />
+                生成任务集
+              </VaButton>
             </template>
-          </VaDataTable>
-        </div>
+          </AppEmptyState>
+
+          <AppEmptyState
+            v-else
+            icon="tasksets"
+            title="选择一个任务集"
+            description="从左侧选择一个任务集，查看任务清单和最近运行。"
+          />
+        </section>
       </div>
     </VaInnerLoading>
-
-    <div v-if="selectedEntry" class="panel">
-      <div class="preview-head">
-        <h2 class="panel-title tight">任务清单 · {{ selectedEntry.name }}</h2>
-        <span v-if="preview" class="muted preview-meta">{{ preview.count }} 条任务</span>
-      </div>
-      <VaAlert
-        v-if="preview?.errors.length"
-        color="danger"
-        border="left"
-        :title="`${preview.errors.length} 行解析失败`"
-        class="block-gap"
-      >
-        <div v-for="item in preview.errors" :key="item.line" class="mono">
-          第 {{ item.line }} 行：{{ item.error }}
-        </div>
-      </VaAlert>
-
-      <VaInnerLoading :loading="previewLoading">
-        <div v-if="preview?.tasks.length" class="table-wrap">
-          <VaDataTable class="ease-table" :items="preview.tasks" :columns="taskColumns" hoverable>
-            <template #cell(id)="{ rowData }">
-              <span class="mono">{{ rowData.id ?? "unnamed" }}</span>
-            </template>
-            <template #cell(input)="{ rowData }">{{ inputPreview(rowData) }}</template>
-            <template #cell(assertions)="{ rowData }">
-              <span class="mono muted">{{ assertionSummary(rowData) }}</span>
-            </template>
-          </VaDataTable>
-        </div>
-        <p v-else-if="!previewLoading" class="muted">这个任务集没有可解析的任务。</p>
-      </VaInnerLoading>
-    </div>
-
-    <div v-if="selectedEntry" class="panel">
-      <h2 class="panel-title">用这个任务集开始评测</h2>
-      <div class="run-form">
-        <label class="field">
-          <span class="field__label">接入目标</span>
-          <VaSelect
-            v-model="form.target"
-            :options="selectedProject?.targets ?? []"
-            text-by="name"
-            value-by="name"
-            placeholder="选择 target"
-            :disabled="!selectedProject"
-          />
-        </label>
-        <div class="field field--action">
-          <VaButton
-            class="ease-btn-primary"
-            :loading="starting"
-            :disabled="!preview?.count || !form.target"
-            @click="startRun"
-          >
-            <AppIcon name="play" :size="16" />
-            开始评测
-          </VaButton>
-        </div>
-      </div>
-    </div>
-  </template>
+  </div>
 
   <VaModal v-model="genVisible" title="为项目生成任务集" size="large" close-button hide-default-actions>
     <div class="gen-head">
@@ -567,7 +950,7 @@ function inputPreview(task: Record<string, unknown>): string {
 
   <VaModal v-model="renameOpen" title="重命名任务集" close-button hide-default-actions>
     <p class="muted modal-note">
-      当前：<span class="mono">{{ renameTarget?.name }}</span>。历史评测记录仍保留原路径。
+      当前：<span class="mono">{{ renameTarget?.name }}</span>。历史评测记录会同步指向新文件名。
     </p>
     <label class="field">
       <span class="field__label">新文件名</span>
@@ -603,11 +986,18 @@ function inputPreview(task: Record<string, unknown>): string {
   display: block;
 }
 
+.taskset-shell {
+  padding: 0;
+  overflow: hidden;
+}
+
 .taskset-toolbar {
   display: flex;
   align-items: flex-end;
   justify-content: space-between;
   gap: 16px;
+  padding: 20px 24px;
+  border-bottom: 1px solid var(--ease-line);
 }
 
 .field--project {
@@ -620,50 +1010,247 @@ function inputPreview(task: Record<string, unknown>): string {
   gap: 8px;
 }
 
-.path-line {
-  margin: 12px 0 0;
+.taskset-layout {
+  display: grid;
+  grid-template-columns: 290px minmax(0, 1fr);
+  min-height: 520px;
+}
+
+.taskset-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding: 16px;
+  border-right: 1px solid var(--ease-line);
+  background: var(--ease-surface-alt);
+}
+
+.list-search {
+  margin-bottom: 6px;
+}
+
+.list-hint {
+  margin: 8px 4px;
+  font-size: 13px;
+}
+
+.taskset-items {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.taskset-item {
+  display: block;
+  width: 100%;
+  padding: 12px;
+  border: 1px solid transparent;
+  border-radius: var(--ease-radius-md);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.taskset-item:hover {
+  background: var(--ease-hover);
+}
+
+.taskset-item--active {
+  background: var(--ease-surface);
+  border-color: var(--ease-line-strong);
+  box-shadow: var(--ease-shadow);
+}
+
+.item-name {
+  display: block;
+  overflow: hidden;
+  color: var(--ease-ink);
   font-size: 14px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.item-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  color: var(--ease-muted);
+  font-size: 12px;
+}
+
+.item-time {
+  margin-left: auto;
+}
+
+.taskset-detail {
+  min-width: 0;
+  padding: 24px;
+}
+
+.detail-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.detail-heading {
+  min-width: 0;
+}
+
+.detail-title {
+  margin: 0;
+  color: var(--ease-ink);
+  font-size: 22px;
+  font-weight: 600;
   word-break: break-all;
 }
 
-.name-cell {
+.meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin-top: 8px;
+  color: var(--ease-muted);
+  font-size: 13px;
+}
+
+.detail-actions {
+  display: flex;
+  flex: none;
+  gap: 4px;
+}
+
+.run-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 12px;
+  margin-top: 20px;
+  padding: 16px;
+  border-radius: var(--ease-radius-md);
+  background: var(--ease-surface-alt);
+}
+
+.run-target {
+  flex: 1;
+  max-width: 360px;
+}
+
+.gate-hint {
+  margin: 0 0 10px;
+  font-size: 13px;
+}
+
+.gate-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 12px 16px;
+}
+
+.gate-checks {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  gap: 6px;
+  padding-bottom: 4px;
+}
+
+.gate-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 14px;
+}
+
+.detail-section {
+  margin-top: 24px;
+  padding-top: 20px;
+  border-top: 1px solid var(--ease-line);
+}
+
+.section-head {
   display: flex;
   align-items: center;
-  gap: 8px;
-}
-
-.row-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.preview-head {
-  display: flex;
-  align-items: baseline;
   justify-content: space-between;
   gap: 12px;
   margin-bottom: 12px;
 }
 
-.panel-title.tight {
-  margin-bottom: 0;
+.section-title {
+  margin: 0;
+  color: var(--ease-ink);
+  font-size: 15px;
+  font-weight: 600;
 }
 
-.preview-meta {
+.section-meta {
   font-size: 12px;
 }
 
-.run-form {
-  display: grid;
-  grid-template-columns: minmax(180px, 1fr) auto;
-  gap: 16px;
-  align-items: end;
+.section-search {
+  max-width: 240px;
 }
 
-.field--action {
-  padding-bottom: 1px;
+.task-table-wrap {
+  max-width: 100%;
+  max-height: 420px;
+  overflow: auto;
+}
+
+.cell-sub {
+  display: none;
+  margin-top: 4px;
+  color: var(--ease-muted);
+  font-size: 12px;
+}
+
+.run-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.run-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 10px 12px;
+  border: 0;
+  border-radius: var(--ease-radius-sm);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.run-row:hover {
+  background: var(--ease-hover);
+}
+
+.run-time {
+  color: var(--ease-muted);
+  white-space: nowrap;
+}
+
+.run-id {
+  overflow: hidden;
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .gen-head {
@@ -703,6 +1290,29 @@ function inputPreview(task: Record<string, unknown>): string {
   gap: 8px;
 }
 
+@media (max-width: 960px) {
+  .taskset-layout {
+    grid-template-columns: 1fr;
+  }
+
+  .taskset-list {
+    border-right: 0;
+    border-bottom: 1px solid var(--ease-line);
+  }
+
+  .taskset-items {
+    flex-direction: row;
+    gap: 8px;
+    overflow-x: auto;
+    padding-bottom: 4px;
+  }
+
+  .taskset-item {
+    flex: 0 0 auto;
+    width: 260px;
+  }
+}
+
 @media (max-width: 767px) {
   .taskset-toolbar {
     flex-direction: column;
@@ -713,7 +1323,56 @@ function inputPreview(task: Record<string, unknown>): string {
     max-width: none;
   }
 
-  .run-form,
+  .taskset-detail {
+    padding: 16px;
+  }
+
+  .detail-head {
+    flex-direction: column;
+  }
+
+  .run-target {
+    max-width: none;
+  }
+
+  .section-head {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .section-search {
+    max-width: none;
+  }
+
+  .task-table-wrap :deep(.va-data-table__table thead th:nth-child(3)),
+  .task-table-wrap :deep(.va-data-table__table tbody td:nth-child(3)) {
+    display: none;
+  }
+
+  .task-table-wrap :deep(.va-data-table__table) {
+    width: 100%;
+    min-width: 0;
+    table-layout: fixed;
+    white-space: normal;
+  }
+
+  .task-table-wrap :deep(.va-data-table__table tbody td) {
+    overflow-wrap: anywhere;
+  }
+
+  .cell-sub {
+    display: block;
+    word-break: break-word;
+  }
+
+  .run-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .run-time {
+    grid-column: 1 / -1;
+  }
+
   .gen-head {
     grid-template-columns: 1fr;
   }
