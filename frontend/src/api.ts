@@ -27,6 +27,9 @@ import type {
   TasksetPreview,
   TasksetRenameResult,
   TasksetSaveResult,
+  TasksetVersionCompare,
+  TasksetVersionDetail,
+  TasksetVersionListing,
   Verification,
 } from "./types";
 
@@ -166,6 +169,33 @@ export function deleteTaskset(projectId: string, name: string): Promise<TasksetD
   );
 }
 
+export function listTasksetVersions(projectId: string, name: string): Promise<TasksetVersionListing> {
+  return getJson<TasksetVersionListing>(
+    `/api/projects/${encodeURIComponent(projectId)}/tasksets/${encodeURIComponent(name)}/versions`,
+  );
+}
+
+export function getTasksetVersion(
+  projectId: string,
+  name: string,
+  versionId: string,
+): Promise<TasksetVersionDetail> {
+  return getJson<TasksetVersionDetail>(
+    `/api/projects/${encodeURIComponent(projectId)}/tasksets/${encodeURIComponent(name)}/versions/${encodeURIComponent(versionId)}`,
+  );
+}
+
+export function compareTasksetVersions(
+  projectId: string,
+  name: string,
+  input: { from: string; to: string },
+): Promise<TasksetVersionCompare> {
+  const query = new URLSearchParams({ from: input.from, to: input.to });
+  return getJson<TasksetVersionCompare>(
+    `/api/projects/${encodeURIComponent(projectId)}/tasksets/${encodeURIComponent(name)}/versions/compare?${query}`,
+  );
+}
+
 export function getTasksetGate(projectId: string, name: string): Promise<TasksetGate> {
   return getJson<TasksetGate>(
     `/api/projects/${encodeURIComponent(projectId)}/tasksets/${encodeURIComponent(name)}/gate`,
@@ -233,7 +263,12 @@ export function listRuns(params: {
   return getJson<Run[]>(`/api/runs?${query}`);
 }
 
-export function createRun(input: { project_id: string; target: string; taskset: string }): Promise<Run> {
+export function createRun(input: {
+  project_id: string;
+  target: string;
+  taskset?: string;
+  taskset_version_id?: string;
+}): Promise<Run> {
   return request<Run>("/api/runs", { method: "POST", body: JSON.stringify(input) });
 }
 

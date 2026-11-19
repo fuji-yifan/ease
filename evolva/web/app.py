@@ -7,7 +7,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -51,6 +51,7 @@ from evolva.web.targets import (
     preflight_target,
     validate_target,
 )
+from evolva.web.versions import diff_tasks, read_taskset, record_version
 from evolva.web.worker import RunWorker, load_tasks
 
 _TERMINAL = {"finished", "error", "cancelled"}
@@ -63,7 +64,8 @@ class ProjectIn(BaseModel):
 class RunIn(BaseModel):
     project_id: str
     target: str
-    taskset: str
+    taskset: str = ""
+    taskset_version_id: str = ""
 
 
 class CandidatePatch(BaseModel):
@@ -190,7 +192,82 @@ def _run_brief(run: dict[str, Any]) -> dict[str, Any]:
         "summary": summary,
         "pass_rate": round(pass_rate, 4) if scored else None,
         "gate": run.get("gate") or {},
+        "taskset_name": run.get("taskset_name") or "",
+        "taskset_version_id": run.get("taskset_version_id") or "",
+        "taskset_version": int(run.get("taskset_version") or 0),
+        "taskset_hash": run.get("taskset_hash") or "",
     }
+
+
+def _version_info(store: Store, run: dict[str, Any]) -> dict[str, Any] | None:
+    version_id = run.get("taskset_version_id") or ""
+    if not version_id:
+        return None
+    row = store.get_taskset_version(version_id, include_content=False)
+    if row is None:
+        return None
+    return {
+        "id": row["id"],
+        "version": row["version"],
+        "content_hash": row["content_hash"],
+        "taskset_name": row["taskset_name"],
+        "created_at": row["created_at"],
+        "source": row["source"],
+    }
+
+
+def _enrich_run(store: Store, run: dict[str, Any] | None) -> dict[str, Any] | None:
+    if run is None:
+        return None
+    info = _version_info(store, run)
+    if info is not None:
+        run["taskset_version_info"] = info
+    return run
+
+
+def _taskset_file_state(home: Path, store: Store, project_id: str, name: str) -> dict[str, Any]:
+    path = _taskset_dir(home, project_id) / name
+    versions = store.list_taskset_versions(
+        project_id=project_id, taskset_name=name, include_content=False
+    )
+    file_hash = ""
+    if path.is_file():
+        try:
+            _content, file_hash = read_taskset(path)
+        except (OSError, UnicodeDecodeError):
+            file_hash = ""
+    current = next((item for item in versions if file_hash and item["content_hash"] == file_hash), None)
+    if not path.is_file():
+        state = "missing"
+    elif not versions:
+        state = "untracked"
+    elif current is not None:
+        state = "clean"
+    else:
+        state = "modified"
+    return {
+        "taskset_name": name,
+        "file_path": str(path),
+        "file_exists": path.is_file(),
+        "file_hash": file_hash,
+        "file_state": state,
+        "latest_version_id": versions[0]["id"] if versions else "",
+        "current_version_id": current["id"] if current is not None else "",
+        "versions": versions,
+    }
+
+
+def _version_run_stats(store: Store, project_id: str) -> dict[str, dict[str, Any]]:
+    stats: dict[str, dict[str, Any]] = {}
+    for run in store.list_runs(project_id=project_id):
+        version_id = run.get("taskset_version_id") or ""
+        if not version_id:
+            continue
+        entry = stats.setdefault(version_id, {"run_count": 0, "last_run": None})
+        entry["run_count"] += 1
+        if entry["last_run"] is None:
+            entry["last_run"] = run
+    return stats
 
 
 def _taskset_entry(path: Path, runs: list[dict[str, Any]] | None = None) -> dict[str, Any]:
@@ -504,7 +581,28 @@ def create_app(*, db_path: str | Path | None = None, clinic_home: str | Path | N
             raise HTTPException(403, detail={"code": "WRITE_DENIED", "message": str(exc)}) from exc
         except FileExistsError as exc:
             raise HTTPException(400, detail={"code": "INVALID_ARGUMENT", "message": str(exc)}) from exc
-        return ok({"path": str(path), "count": len(tasks)})
+        try:
+            written, written_hash = read_taskset(path)
+        except (OSError, UnicodeDecodeError) as exc:
+            raise HTTPException(400, detail={"code": "INVALID_ARGUMENT", "message": str(exc)}) from exc
+        version, created = record_version(
+            store,
+            project_id=project["id"],
+            taskset_name=path.name,
+            content=written,
+            source="save",
+            content_hash_value=written_hash,
+        )
+        return ok(
+            {
+                "path": str(path),
+                "count": len(tasks),
+                "version_id": version["id"],
+                "version": version["version"],
+                "content_hash": version["content_hash"],
+                "version_created": created,
+            }
+        )
 
     @app.patch("/api/projects/{project_id}/tasksets/{name}")
     def rename_project_taskset(project_id: str, name: str, body: TasksetRenameIn) -> dict[str, Any]:
@@ -546,8 +644,19 @@ def create_app(*, db_path: str | Path | None = None, clinic_home: str | Path | N
             project_id=project["id"],
             old_path=_path_key(str(source)),
             new_path=_path_key(str(destination)),
+            new_name=new_name,
         )
-        return ok({"name": new_name, "old_name": source.name, "path": str(destination)})
+        version_stats = store.rename_taskset_versions(
+            project_id=project["id"], old_name=source.name, new_name=new_name
+        )
+        return ok(
+            {
+                "name": new_name,
+                "old_name": source.name,
+                "path": str(destination),
+                "versions": version_stats,
+            }
+        )
 
     @app.delete("/api/projects/{project_id}/tasksets/{name}")
     def delete_project_taskset(project_id: str, name: str) -> dict[str, Any]:
@@ -567,7 +676,13 @@ def create_app(*, db_path: str | Path | None = None, clinic_home: str | Path | N
                 sidecar.unlink()
             except OSError:
                 pass
-        return ok({"deleted": name, "path": str(path)})
+        return ok(
+            {
+                "deleted": name,
+                "path": str(path),
+                "versions_kept": store.count_taskset_versions(project_id=project["id"], taskset_name=name),
+            }
+        )
 
     def _gate_target(project_id: str, name: str) -> tuple[dict[str, Any], Path]:
         project = store.get_project(project_id)
@@ -621,6 +736,98 @@ def create_app(*, db_path: str | Path | None = None, clinic_home: str | Path | N
         deleted = clear_gate(path)
         return ok({"name": name, "deleted": deleted})
 
+    def _version_target(project_id: str, name: str) -> dict[str, Any]:
+        project = store.get_project(project_id)
+        if project is None:
+            raise HTTPException(404, detail={"code": "PROJECT_NOT_FOUND", "message": f"project not found: {project_id}"})
+        _validate_taskset_name(name)
+        return project
+
+    def _version_or_404(project_id: str, name: str, version_id: str) -> dict[str, Any]:
+        row = store.get_taskset_version(version_id)
+        if row is None or row["project_id"] != project_id or row["taskset_name"] != name:
+            raise HTTPException(404, detail={"code": "VERSION_NOT_FOUND", "message": f"taskset version not found: {version_id}"})
+        return row
+
+    def _compare_side(project_id: str, name: str, ref: str) -> dict[str, Any]:
+        if ref == "current":
+            path = _taskset_dir(home, project_id) / name
+            if not path.is_file():
+                raise HTTPException(404, detail={"code": "TASKSET_NOT_FOUND", "message": f"taskset not found: {name}"})
+            try:
+                content, hash_value = read_taskset(path)
+            except (OSError, UnicodeDecodeError) as exc:
+                raise HTTPException(400, detail={"code": "INVALID_ARGUMENT", "message": str(exc)}) from exc
+            tasks, errors = parse_jsonl_text(content)
+            if errors:
+                raise HTTPException(
+                    400,
+                    detail={"code": "INVALID_ARGUMENT", "message": errors[0]["error"], "line": errors[0]["line"]},
+                )
+            return {
+                "id": "current",
+                "version": None,
+                "content_hash": hash_value,
+                "task_count": len(tasks),
+                "created_at": None,
+                "label": "当前文件",
+                "tasks": tasks,
+            }
+        row = _version_or_404(project_id, name, ref)
+        tasks, errors = parse_jsonl_text(row["content"])
+        if errors:
+            raise HTTPException(
+                400,
+                detail={"code": "INVALID_ARGUMENT", "message": errors[0]["error"], "line": errors[0]["line"]},
+            )
+        return {
+            "id": row["id"],
+            "version": row["version"],
+            "content_hash": row["content_hash"],
+            "task_count": row["task_count"],
+            "created_at": row["created_at"],
+            "label": f"v{row['version']}",
+            "tasks": tasks,
+        }
+
+    @app.get("/api/projects/{project_id}/tasksets/{name}/versions")
+    def list_taskset_versions(project_id: str, name: str) -> dict[str, Any]:
+        project = _version_target(project_id, name)
+        state = _taskset_file_state(home, store, project["id"], name)
+        stats = _version_run_stats(store, project["id"])
+        versions = []
+        for item in state.pop("versions"):
+            entry = stats.get(item["id"], {"run_count": 0, "last_run": None})
+            versions.append(
+                {
+                    **item,
+                    "run_count": entry["run_count"],
+                    "last_run": _run_brief(entry["last_run"]) if entry["last_run"] is not None else None,
+                    "is_current": item["id"] == state["current_version_id"],
+                }
+            )
+        return ok({**state, "version_count": len(versions), "versions": versions})
+
+    @app.get("/api/projects/{project_id}/tasksets/{name}/versions/compare")
+    def compare_taskset_versions(
+        project_id: str,
+        name: str,
+        from_version: str = Query(alias="from"),
+        to_version: str = Query(alias="to"),
+    ) -> dict[str, Any]:
+        project = _version_target(project_id, name)
+        left = _compare_side(project["id"], name, from_version)
+        right = _compare_side(project["id"], name, to_version)
+        result = diff_tasks(left.pop("tasks"), right.pop("tasks"))
+        return ok({"taskset_name": name, "from": left, "to": right, **result})
+
+    @app.get("/api/projects/{project_id}/tasksets/{name}/versions/{version_id}")
+    def get_taskset_version(project_id: str, name: str, version_id: str) -> dict[str, Any]:
+        project = _version_target(project_id, name)
+        row = _version_or_404(project["id"], name, version_id)
+        tasks, errors = parse_jsonl_text(row["content"])
+        return ok({**row, "tasks": tasks, "errors": errors})
+
     @app.get("/api/runs")
     def list_runs(project_id: str | None = None, taskset: str | None = None, limit: int = 50) -> dict[str, Any]:
         if project_id is not None and store.get_project(project_id) is None:
@@ -639,28 +846,83 @@ def create_app(*, db_path: str | Path | None = None, clinic_home: str | Path | N
         target = next((item for item in project["targets"] if item["name"] == body.target), None)
         if target is None:
             raise HTTPException(400, detail={"code": "INVALID_ARGUMENT", "message": f"unknown target: {body.target}"})
-        taskset = Path(body.taskset).expanduser().resolve()
-        if not taskset.exists():
-            raise HTTPException(400, detail={"code": "INVALID_ARGUMENT", "message": f"taskset not found: {taskset}"})
-        try:
-            if not load_tasks(taskset):
-                raise ValueError("taskset is empty")
-        except (ValueError, json.JSONDecodeError) as exc:
-            raise HTTPException(400, detail={"code": "INVALID_ARGUMENT", "message": str(exc)}) from exc
+
+        if body.taskset_version_id:
+            version = store.get_taskset_version(body.taskset_version_id)
+            if version is None or version["project_id"] != project["id"]:
+                raise HTTPException(
+                    404,
+                    detail={"code": "VERSION_NOT_FOUND", "message": f"taskset version not found: {body.taskset_version_id}"},
+                )
+            taskset_name = version["taskset_name"]
+            taskset = (
+                Path(body.taskset).expanduser().resolve()
+                if body.taskset
+                else _taskset_dir(home, project["id"]) / taskset_name
+            )
+            content = version["content"]
+            content_hash_value = version["content_hash"]
+            version_id = version["id"]
+            version_number = version["version"]
+        else:
+            if not body.taskset:
+                raise HTTPException(400, detail={"code": "INVALID_ARGUMENT", "message": "taskset is required"})
+            taskset = Path(body.taskset).expanduser().resolve()
+            if not taskset.is_file():
+                raise HTTPException(400, detail={"code": "INVALID_ARGUMENT", "message": f"taskset not found: {taskset}"})
+            try:
+                content, content_hash_value = read_taskset(taskset)
+            except (OSError, UnicodeDecodeError) as exc:
+                raise HTTPException(400, detail={"code": "INVALID_ARGUMENT", "message": str(exc)}) from exc
+            taskset_name = taskset.name
+            version, _created = record_version(
+                store,
+                project_id=project["id"],
+                taskset_name=taskset_name,
+                content=content,
+                source="run",
+                content_hash_value=content_hash_value,
+            )
+            version_id = version["id"]
+            version_number = version["version"]
+
+        tasks, errors = parse_jsonl_text(content)
+        if errors:
+            raise HTTPException(
+                400,
+                detail={"code": "INVALID_ARGUMENT", "message": errors[0]["error"], "line": errors[0]["line"]},
+            )
+        if not tasks:
+            raise HTTPException(400, detail={"code": "INVALID_ARGUMENT", "message": "taskset is empty"})
+
+        gate_snapshot: dict[str, Any] = {"gate": None, "error": ""}
+        if taskset.is_file():
+            gate, gate_error = load_gate(taskset)
+            gate_snapshot = {"gate": gate.to_dict() if gate is not None else None, "error": gate_error}
+
         try:
             preflight_target(target)
         except TargetValidationError as exc:
             raise HTTPException(409, detail={"code": exc.code, "message": str(exc)}) from exc
-        run = store.create_run(project_id=project["id"], target_id=target["id"], taskset_path=str(taskset))
+        run = store.create_run(
+            project_id=project["id"],
+            target_id=target["id"],
+            taskset_path=str(taskset),
+            taskset_version_id=version_id,
+            taskset_hash=content_hash_value,
+            taskset_name=taskset_name,
+            taskset_version=version_number,
+            gate_config_json=json.dumps(gate_snapshot, ensure_ascii=False),
+        )
         worker.start(run["id"])
-        return ok(store.get_run(run["id"]))
+        return ok(_enrich_run(store, store.get_run(run["id"])))
 
     @app.get("/api/runs/{run_id}")
     def get_run(run_id: str) -> dict[str, Any]:
         run = store.get_run(run_id)
         if run is None:
             raise HTTPException(404, detail={"code": "RUN_NOT_FOUND", "message": f"run not found: {run_id}"})
-        return ok(run)
+        return ok(_enrich_run(store, run))
 
     @app.get("/api/runs/{run_id}/report")
     def get_report(run_id: str) -> dict[str, Any]:
@@ -685,10 +947,15 @@ def create_app(*, db_path: str | Path | None = None, clinic_home: str | Path | N
         existing = report.get("attribution")
         if isinstance(existing, dict):
             return ok(existing)
-        try:
-            tasks = load_tasks(run["taskset_path"])
-        except (OSError, ValueError):
-            tasks = []
+        tasks: list[dict[str, Any]] = []
+        snapshot = store.get_taskset_version(run["taskset_version_id"]) if run.get("taskset_version_id") else None
+        if snapshot is not None:
+            tasks, _errors = parse_jsonl_text(snapshot["content"])
+        if not tasks:
+            try:
+                tasks = load_tasks(run["taskset_path"])
+            except (OSError, ValueError):
+                tasks = []
         return ok(attribute_report(report, tasks))
 
     @app.get("/api/runs/{run_id}/suggestions")

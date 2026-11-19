@@ -29,3 +29,23 @@ The migration excludes provider configuration and MCP server configuration.
 Move provider secrets to the operating-system credential store separately by
 setting `EVOLVA_CREDENTIAL_BACKEND=keyring`, installing `evolva[credentials]`,
 and saving the API key again from `/config wizard`.
+
+## SQLite: taskset snapshot versioning
+
+`~/.ease/ease.db` is migrated automatically at startup. The `taskset_version`
+table is created with `CREATE TABLE IF NOT EXISTS`; the `run` table gains five
+columns via `ALTER TABLE`, guarded by `PRAGMA table_info(run)` so restarts are
+idempotent:
+
+| Column | Purpose |
+|---|---|
+| `taskset_version_id` | bound snapshot id (`''` for legacy runs) |
+| `taskset_hash` | sha256 of the exact bytes executed |
+| `taskset_name` | taskset file name at run time |
+| `taskset_version` | snapshot version number |
+| `gate_config_json` | gate config captured when the run was created |
+
+Legacy runs are backfilled with `taskset_name = basename(taskset_path)`; their
+version columns stay empty and the worker falls back to reading the file, as
+before. No manual step or data rewrite is required. Snapshots are kept when a
+taskset file is renamed or deleted, so historical runs remain reproducible.

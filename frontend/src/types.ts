@@ -80,6 +80,92 @@ export interface Run {
   created_at: string;
   started_at: string | null;
   ended_at: string | null;
+  taskset_name?: string;
+  taskset_version_id?: string;
+  taskset_version?: number;
+  taskset_hash?: string;
+  gate_config?: { gate: GateConfig | null; error: string } | null;
+  taskset_version_info?: TasksetVersionInfo | null;
+}
+
+export interface TasksetVersionInfo {
+  id: string;
+  version: number;
+  content_hash: string;
+  taskset_name: string;
+  created_at: string;
+  source: string;
+}
+
+export interface TasksetVersionSummary {
+  id: string;
+  taskset_name: string;
+  version: number;
+  content_hash: string;
+  task_count: number;
+  source: string;
+  note?: string;
+  created_at: string;
+  run_count: number;
+  last_run: TasksetLastRun | null;
+  is_current: boolean;
+}
+
+export type TasksetFileState = "clean" | "modified" | "untracked" | "missing";
+
+export interface TasksetVersionListing {
+  taskset_name: string;
+  file_path: string;
+  file_exists: boolean;
+  file_hash: string;
+  file_state: TasksetFileState | string;
+  version_count: number;
+  latest_version_id: string;
+  current_version_id: string;
+  versions: TasksetVersionSummary[];
+}
+
+export interface TasksetVersionDetail extends TasksetVersionSummary {
+  project_id: string;
+  content: string;
+  tasks: Record<string, unknown>[];
+  errors: { line: number; error: string }[];
+}
+
+export interface TasksetVersionSide {
+  id: string;
+  version: number | null;
+  content_hash: string;
+  task_count: number;
+  created_at: string | null;
+  label: string;
+}
+
+export type TaskDiffStatus = "added" | "removed" | "changed" | "unchanged";
+
+export interface TaskDiffEntry {
+  id: string;
+  status: TaskDiffStatus;
+  changed_fields: string[];
+  from: Record<string, unknown> | null;
+  to: Record<string, unknown> | null;
+  diff: string;
+}
+
+export interface TasksetVersionCompare {
+  taskset_name: string;
+  from: TasksetVersionSide;
+  to: TasksetVersionSide;
+  summary: {
+    added: number;
+    removed: number;
+    changed: number;
+    unchanged: number;
+    from_total: number;
+    to_total: number;
+  };
+  duplicate_ids: string[];
+  tasks: TaskDiffEntry[];
 }
 
 export interface RunSummary {
@@ -476,6 +562,10 @@ export interface TasksetDraft {
 export interface TasksetSaveResult {
   path: string;
   count: number;
+  version_id?: string;
+  version?: number;
+  content_hash?: string;
+  version_created?: boolean;
 }
 
 export interface TasksetLastRun {
@@ -507,9 +597,11 @@ export interface TasksetRenameResult {
   name: string;
   old_name: string;
   path: string;
+  versions?: { moved: number; merged: number; renumbered: number };
 }
 
 export interface TasksetDeleteResult {
   deleted: string;
   path: string;
+  versions_kept?: number;
 }

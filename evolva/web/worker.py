@@ -7,10 +7,11 @@ from pathlib import Path
 from typing import Any
 
 from evolva.config import AgentConfig
-from evolva.eval.goals import load_gate
+from evolva.eval.goals import GateConfig, load_gate
 from evolva.eval.harness import EvalHarness
 from evolva.project.advisor import write_suggestions
 from evolva.project.attribution import attribute_report, attribute_task
+from evolva.project.taskset_gen import parse_jsonl_text
 from evolva.web.store import Store
 from evolva.web.targets import spec_with_store_targets
 
@@ -69,8 +70,15 @@ class RunWorker:
         self.store.update_run(run_id, status="preparing", started_at=_now())
         adapter = None
         try:
-            tasks = load_tasks(run["taskset_path"])
-            gate_config, gate_error = load_gate(Path(run["taskset_path"]))
+            content, taskset_name = self._content_for_run(run)
+            if content is None:
+                tasks = load_tasks(run["taskset_path"])
+            else:
+                tasks, errors = parse_jsonl_text(content)
+                if errors:
+                    raise ValueError(f"taskset line {errors[0]['line']}: {errors[0]['error']}")
+            gate_config, gate_error = self._gate_for_run(run, Path(run["taskset_path"]))
+            display_name = Path(taskset_name).stem
             # total is emitted up front so the UI can show "done / total"
             # progress from the first event instead of waiting for the report.
             self._emit(
@@ -118,15 +126,21 @@ class RunWorker:
                         "vetoed": bool((result.score_report or {}).get("vetoes")),
                     },
                 )
-            payload = harness.report_payload(results, name=Path(run["taskset_path"]).stem)
+            payload = harness.report_payload(results, name=display_name)
             payload["target_name"] = target_row["name"]
+            payload["taskset"] = {
+                "name": taskset_name,
+                "version_id": run.get("taskset_version_id") or "",
+                "version": int(run.get("taskset_version") or 0),
+                "content_hash": run.get("taskset_hash") or "",
+            }
             attribution = attribute_report(payload, tasks)
             payload["attribution"] = attribution
             for task_id, entry in attribution["tasks"].items():
                 if task_id in payload["tasks"]:
                     payload["tasks"][task_id]["attribution"] = entry
             gate_payload = self._compute_gate(
-                harness, run, results, gate_config, gate_error, name=Path(run["taskset_path"]).stem
+                harness, run, results, gate_config, gate_error, name=display_name
             )
             if gate_payload is not None:
                 payload["gate"] = gate_payload
@@ -168,6 +182,32 @@ class RunWorker:
         finally:
             if adapter is not None:
                 adapter.close()
+
+    def _content_for_run(self, run: dict[str, Any]) -> tuple[str | None, str]:
+        version_id = run.get("taskset_version_id") or ""
+        if not version_id:
+            return None, run.get("taskset_name") or Path(run["taskset_path"]).name
+        version = self.store.get_taskset_version(version_id)
+        if version is None:
+            raise ValueError(f"taskset version snapshot missing: {version_id}")
+        return version["content"], version["taskset_name"]
+
+    def _gate_for_run(self, run: dict[str, Any], path: Path) -> tuple[GateConfig | None, str]:
+        if not run.get("taskset_version_id"):
+            return load_gate(path)
+        snapshot = run.get("gate_config")
+        if not snapshot:
+            return None, ""
+        error = str(snapshot.get("error") or "")
+        if error:
+            return None, error
+        raw = snapshot.get("gate")
+        if not raw:
+            return None, ""
+        config = GateConfig.from_dict(raw)
+        if config.errors:
+            return None, "invalid gate: " + "; ".join(config.errors)
+        return config, ""
 
     def _compute_gate(
         self,
@@ -218,17 +258,20 @@ class RunWorker:
             if not candidate.is_absolute():
                 candidate = taskset.parent / candidate
             return candidate
+        wanted_name = run.get("taskset_name") or taskset.name
         for other in self.store.list_runs(project_id=run["project_id"]):
             if other["id"] == run["id"] or other["status"] != "finished":
                 continue
             if not other.get("report_path"):
                 continue
-            try:
-                if Path(other["taskset_path"]).expanduser().resolve() != taskset:
-                    continue
-            except OSError:
-                continue
-            return Path(other["report_path"]).expanduser()
+            same = bool(other.get("taskset_name")) and other["taskset_name"] == wanted_name
+            if not same:
+                try:
+                    same = Path(other["taskset_path"]).expanduser().resolve() == taskset
+                except OSError:
+                    same = False
+            if same:
+                return Path(other["report_path"]).expanduser()
         return None
 
     def _fail(self, run_id: str, message: str) -> None:

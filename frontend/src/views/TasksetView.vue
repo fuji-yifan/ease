@@ -7,6 +7,7 @@ import AppIcon from "../components/AppIcon.vue";
 import AppPageHeader from "../components/AppPageHeader.vue";
 import LoadErrorState from "../components/LoadErrorState.vue";
 import StatusChip from "../components/StatusChip.vue";
+import TasksetCompareDialog from "../components/TasksetCompareDialog.vue";
 import { useAppToast } from "../composables/useAppToast";
 import {
   createRun,
@@ -15,8 +16,10 @@ import {
   errorMessage,
   generateTaskset,
   getTasksetGate,
+  getTasksetVersion,
   listRuns,
   listTasksets,
+  listTasksetVersions,
   previewTaskset,
   putTasksetGate,
   renameTaskset,
@@ -32,6 +35,9 @@ import type {
   TasksetGate,
   TasksetLastRun,
   TasksetPreview,
+  TasksetVersionDetail,
+  TasksetVersionListing,
+  TasksetVersionSummary,
 } from "../types";
 import { formatDateShort, formatDateTime } from "../utils/datetime";
 
@@ -75,6 +81,16 @@ const deleteOpen = ref(false);
 const deleteTarget = ref<TasksetEntry | null>(null);
 const deleteBusy = ref(false);
 
+const versions = ref<TasksetVersionListing | null>(null);
+const versionsLoading = ref(false);
+const versionDetailOpen = ref(false);
+const versionDetailLoading = ref(false);
+const versionDetail = ref<TasksetVersionDetail | null>(null);
+const compareOpen = ref(false);
+const compareFrom = ref("");
+const compareTo = ref("");
+const versionStartingId = ref("");
+
 const gateLoading = ref(false);
 const gateSaving = ref(false);
 const gateConfigured = ref(false);
@@ -95,6 +111,17 @@ const selectedProject = computed(() => store.projectById(projectId.value) ?? nul
 const selectedEntry = computed(
   () => tasksets.value.find((item) => item.path === selectedPath.value) ?? null,
 );
+
+const versionBadge = computed<{ label: string; tone: ChipTone } | null>(() => {
+  const state = versions.value;
+  if (!state) return null;
+  if (state.file_state === "missing") return { label: "文件已删除（历史保留）", tone: "danger" };
+  if (state.file_state === "untracked") return { label: "尚无快照", tone: "secondary" };
+  if (state.file_state === "modified") return { label: "文件已修改，尚未评测", tone: "warning" };
+  const current = state.versions.find((item) => item.id === state.current_version_id);
+  if (!current) return { label: "尚无快照", tone: "secondary" };
+  return { label: `v${current.version} · ${state.file_hash.slice(0, 8)}`, tone: "success" };
+});
 
 const filteredTasksets = computed(() => {
   const query = listQuery.value.trim().toLowerCase();
@@ -177,6 +204,7 @@ function onProjectChange(value: string) {
   recentRuns.value = [];
   listQuery.value = "";
   taskQuery.value = "";
+  resetVersions();
   if (value) loadTasksets();
 }
 
@@ -187,6 +215,7 @@ async function loadTasksets(preferredPath = "") {
     selectedPath.value = "";
     preview.value = null;
     recentRuns.value = [];
+    resetVersions();
     return;
   }
   listLoading.value = true;
@@ -211,6 +240,7 @@ async function selectTaskset(path: string) {
     preview.value = null;
     recentRuns.value = [];
     resetGateForm();
+    resetVersions();
     return;
   }
   const project = projectId.value;
@@ -219,12 +249,16 @@ async function selectTaskset(path: string) {
   previewLoading.value = true;
   runsLoading.value = true;
   gateLoading.value = true;
-  const [previewResult, runsResult, gateResult] = await Promise.allSettled([
+  versionsLoading.value = true;
+  const [previewResult, runsResult, gateResult, versionsResult] = await Promise.allSettled([
     previewTaskset(path),
     listRuns({ project_id: project, taskset: path, limit: 8 }),
     getTasksetGate(project, name),
+    listTasksetVersions(project, name),
   ]);
   if (selectedPath.value !== path || projectId.value !== project) return;
+  versions.value = versionsResult.status === "fulfilled" ? versionsResult.value : null;
+  versionsLoading.value = false;
   if (previewResult.status === "fulfilled") {
     preview.value = previewResult.value;
     if (preview.value.errors.length) {
@@ -244,6 +278,14 @@ async function selectTaskset(path: string) {
   previewLoading.value = false;
   runsLoading.value = false;
   gateLoading.value = false;
+}
+
+function resetVersions() {
+  versions.value = null;
+  versionsLoading.value = false;
+  versionDetail.value = null;
+  versionDetailOpen.value = false;
+  compareOpen.value = false;
 }
 
 function resetGateForm() {
@@ -342,6 +384,73 @@ async function clearGate() {
     toast.error(errorMessage(error));
   } finally {
     gateSaving.value = false;
+  }
+}
+
+function versionSourceLabel(source: string): string {
+  if (source === "save") return "保存";
+  if (source === "run") return "评测";
+  return source || "—";
+}
+
+function previousVersionOf(version: TasksetVersionSummary): TasksetVersionSummary | null {
+  const list = versions.value?.versions ?? [];
+  const index = list.findIndex((item) => item.id === version.id);
+  return index >= 0 ? list[index + 1] ?? null : null;
+}
+
+async function viewVersion(version: TasksetVersionSummary) {
+  const entry = selectedEntry.value;
+  if (!entry) return;
+  versionDetailOpen.value = true;
+  versionDetailLoading.value = true;
+  versionDetail.value = null;
+  try {
+    versionDetail.value = await getTasksetVersion(projectId.value, entry.name, version.id);
+  } catch (error) {
+    versionDetailOpen.value = false;
+    toast.error(errorMessage(error));
+  } finally {
+    versionDetailLoading.value = false;
+  }
+}
+
+function openCompare(fromId: string, toId: string) {
+  compareFrom.value = fromId;
+  compareTo.value = toId;
+  compareOpen.value = true;
+}
+
+function compareWithCurrent(version: TasksetVersionSummary) {
+  if (!versions.value?.file_exists || version.is_current) return;
+  openCompare(version.id, "current");
+}
+
+function compareWithPrevious(version: TasksetVersionSummary) {
+  const previous = previousVersionOf(version);
+  if (!previous) return;
+  openCompare(previous.id, version.id);
+}
+
+async function runVersion(version: TasksetVersionSummary) {
+  const entry = selectedEntry.value;
+  if (!entry || !selectedProject.value || !form.target) {
+    toast.warning("请选择项目和接入目标");
+    return;
+  }
+  versionStartingId.value = version.id;
+  try {
+    const run = await createRun({
+      project_id: selectedProject.value.id,
+      target: form.target,
+      taskset_version_id: version.id,
+    });
+    store.rememberProjectTaskset(selectedProject.value.id, entry.path);
+    router.push(`/runs/${run.id}`);
+  } catch (error) {
+    toast.error(errorMessage(error));
+  } finally {
+    versionStartingId.value = "";
   }
 }
 
@@ -650,6 +759,7 @@ function inputPreview(task: Record<string, unknown>): string {
                   <span>{{ selectedEntry.count }} 条任务</span>
                   <span v-if="selectedEntry.run_count">已运行 {{ selectedEntry.run_count }} 次</span>
                   <span>更新于 {{ formatDateTime(selectedEntry.updated_at) }}</span>
+                  <StatusChip v-if="versionBadge" :label="versionBadge.label" :tone="versionBadge.tone" />
                 </div>
               </div>
               <div class="detail-actions">
@@ -763,6 +873,69 @@ function inputPreview(task: Record<string, unknown>): string {
                     清空目标
                   </VaButton>
                 </div>
+              </VaInnerLoading>
+            </section>
+
+            <section class="detail-section">
+              <div class="section-head">
+                <h3 class="section-title">
+                  版本历史
+                  <span class="muted">{{ versions?.version_count ?? 0 }} 个快照</span>
+                </h3>
+                <span class="muted section-meta">评测绑定快照，之后改文件不影响历史</span>
+              </div>
+              <VaInnerLoading :loading="versionsLoading">
+                <div v-if="versions?.versions.length" class="version-list">
+                  <div v-for="version in versions.versions" :key="version.id" class="version-row">
+                    <div class="version-main">
+                      <span class="version-badge mono">v{{ version.version }}</span>
+                      <span class="version-meta">{{ version.task_count }} 条任务</span>
+                      <span class="version-meta">
+                        {{ versionSourceLabel(version.source) }} · {{ formatDateTime(version.created_at) }}
+                      </span>
+                      <StatusChip v-if="version.is_current" label="当前文件" tone="success" />
+                      <span class="mono version-hash" :title="version.content_hash">
+                        {{ version.content_hash.slice(0, 8) }}
+                      </span>
+                      <span class="version-meta">
+                        {{ version.run_count ? `运行 ${version.run_count} 次` : "未运行" }}
+                      </span>
+                    </div>
+                    <div class="version-actions">
+                      <VaButton preset="plain" class="ease-btn-text" @click="viewVersion(version)">
+                        查看任务
+                      </VaButton>
+                      <VaButton
+                        preset="plain"
+                        class="ease-btn-text"
+                        :disabled="!versions.file_exists || version.is_current"
+                        @click="compareWithCurrent(version)"
+                      >
+                        与当前对比
+                      </VaButton>
+                      <VaButton
+                        preset="plain"
+                        class="ease-btn-text"
+                        :disabled="!previousVersionOf(version)"
+                        @click="compareWithPrevious(version)"
+                      >
+                        与上一版对比
+                      </VaButton>
+                      <VaButton
+                        class="ease-btn-primary"
+                        size="small"
+                        :loading="versionStartingId === version.id"
+                        :disabled="!form.target || Boolean(versionStartingId)"
+                        @click="runVersion(version)"
+                      >
+                        用此版本评测
+                      </VaButton>
+                    </div>
+                  </div>
+                </div>
+                <p v-else-if="!versionsLoading" class="muted">
+                  还没有快照：开始一次评测或保存任务集后会自动生成。
+                </p>
               </VaInnerLoading>
             </section>
 
@@ -979,6 +1152,66 @@ function inputPreview(task: Record<string, unknown>): string {
       </div>
     </template>
   </VaModal>
+
+  <VaModal
+    v-model="versionDetailOpen"
+    :title="versionDetail ? `版本快照 v${versionDetail.version}` : '版本快照'"
+    size="large"
+    close-button
+    hide-default-actions
+  >
+    <VaInnerLoading :loading="versionDetailLoading">
+      <template v-if="versionDetail">
+        <div class="meta-row version-detail-meta">
+          <span class="mono">{{ versionDetail.taskset_name }}</span>
+          <span>{{ versionDetail.task_count }} 条任务</span>
+          <span>{{ versionSourceLabel(versionDetail.source) }} · {{ formatDateTime(versionDetail.created_at) }}</span>
+          <span class="mono">{{ versionDetail.content_hash.slice(0, 12) }}</span>
+        </div>
+        <VaAlert
+          v-if="versionDetail.errors.length"
+          color="danger"
+          border="left"
+          :title="`${versionDetail.errors.length} 行解析失败`"
+          class="block-gap"
+        >
+          <div v-for="item in versionDetail.errors" :key="item.line" class="mono">
+            第 {{ item.line }} 行：{{ item.error }}
+          </div>
+        </VaAlert>
+        <div v-if="versionDetail.tasks.length" class="table-wrap task-table-wrap">
+          <VaDataTable class="ease-table" :items="versionDetail.tasks" :columns="taskColumns" hoverable>
+            <template #cell(id)="{ rowData }">
+              <span class="mono">{{ rowData.id ?? "unnamed" }}</span>
+            </template>
+            <template #cell(input)="{ rowData }">
+              <div>{{ inputPreview(rowData) }}</div>
+              <div class="cell-sub mono">{{ assertionSummary(rowData) }}</div>
+            </template>
+            <template #cell(assertions)="{ rowData }">
+              <span class="mono muted">{{ assertionSummary(rowData) }}</span>
+            </template>
+          </VaDataTable>
+        </div>
+        <p v-else class="muted">这个快照没有可解析的任务。</p>
+      </template>
+    </VaInnerLoading>
+    <template #footer>
+      <div class="modal-footer">
+        <VaButton preset="secondary" class="ease-btn-outline" @click="versionDetailOpen = false">
+          关闭
+        </VaButton>
+      </div>
+    </template>
+  </VaModal>
+
+  <TasksetCompareDialog
+    v-model:visible="compareOpen"
+    :project-id="projectId"
+    :taskset-name="selectedEntry?.name ?? ''"
+    :from-id="compareFrom"
+    :to-id="compareTo"
+  />
 </template>
 
 <style scoped>
@@ -1172,6 +1405,64 @@ function inputPreview(task: Record<string, unknown>): string {
   margin-top: 14px;
 }
 
+.version-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.version-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--ease-radius-sm);
+}
+
+.version-row:hover {
+  background: var(--ease-hover);
+}
+
+.version-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  font-size: 13px;
+}
+
+.version-badge {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--ease-surface-alt);
+  color: var(--ease-ink);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.version-meta {
+  color: var(--ease-muted);
+}
+
+.version-hash {
+  color: var(--ease-muted);
+  font-size: 12px;
+}
+
+.version-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.version-detail-meta {
+  margin: 0 0 14px;
+}
+
 .detail-section {
   margin-top: 24px;
   padding-top: 20px;
@@ -1338,6 +1629,15 @@ function inputPreview(task: Record<string, unknown>): string {
   .section-head {
     flex-direction: column;
     align-items: stretch;
+  }
+
+  .version-row {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .version-actions {
+    width: 100%;
   }
 
   .section-search {

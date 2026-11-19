@@ -45,6 +45,24 @@ CREATE TABLE IF NOT EXISTS run (
   ended_at TEXT
 );
 
+CREATE TABLE IF NOT EXISTS taskset_version (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  taskset_name TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  content_hash TEXT NOT NULL,
+  task_count INTEGER NOT NULL DEFAULT 0,
+  content TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT 'run',
+  note TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  UNIQUE (project_id, taskset_name, content_hash),
+  UNIQUE (project_id, taskset_name, version)
+);
+
+CREATE INDEX IF NOT EXISTS taskset_version_name_idx
+  ON taskset_version (project_id, taskset_name, version DESC);
+
 CREATE TABLE IF NOT EXISTS event (
   run_id TEXT NOT NULL,
   seq INTEGER NOT NULL,
@@ -155,11 +173,28 @@ _EXPERIENCE_EDITABLE = {
 }
 
 
+_RUN_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("taskset_version_id", "TEXT NOT NULL DEFAULT ''"),
+    ("taskset_hash", "TEXT NOT NULL DEFAULT ''"),
+    ("taskset_name", "TEXT NOT NULL DEFAULT ''"),
+    ("taskset_version", "INTEGER NOT NULL DEFAULT 0"),
+    ("gate_config_json", "TEXT NOT NULL DEFAULT ''"),
+)
+
+
 def _migrate_run(conn: sqlite3.Connection) -> None:
-    """Add the gate snapshot column to databases created before P0 gates."""
+    """Add gate/taskset snapshot columns to databases created before P0/P1."""
     existing = {row[1] for row in conn.execute("PRAGMA table_info(run)")}
     if "gate_json" not in existing:
         conn.execute("ALTER TABLE run ADD COLUMN gate_json TEXT NOT NULL DEFAULT '{}'")
+    for name, ddl in _RUN_COLUMNS:
+        if name not in existing:
+            conn.execute(f"ALTER TABLE run ADD COLUMN {name} {ddl}")
+    for row in conn.execute("SELECT id, taskset_path FROM run WHERE taskset_name = ''").fetchall():
+        conn.execute(
+            "UPDATE run SET taskset_name = ? WHERE id = ?",
+            (Path(row["taskset_path"]).name, row["id"]),
+        )
 
 
 def _migrate_experience(conn: sqlite3.Connection) -> None:
@@ -302,12 +337,36 @@ class Store:
         with self._connect() as conn:
             conn.execute("UPDATE target SET status = ? WHERE id = ?", (status, target_id))
 
-    def create_run(self, *, project_id: str, target_id: str, taskset_path: str) -> dict[str, Any]:
+    def create_run(
+        self,
+        *,
+        project_id: str,
+        target_id: str,
+        taskset_path: str,
+        taskset_version_id: str = "",
+        taskset_hash: str = "",
+        taskset_name: str = "",
+        taskset_version: int = 0,
+        gate_config_json: str = "",
+    ) -> dict[str, Any]:
         run_id = f"run_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
         with self._connect() as conn:
             conn.execute(
-                "INSERT INTO run (id, project_id, target_id, taskset_path, status, created_at) VALUES (?, ?, ?, ?, 'queued', ?)",
-                (run_id, project_id, target_id, taskset_path, _now()),
+                "INSERT INTO run (id, project_id, target_id, taskset_path, status, created_at, "
+                "taskset_version_id, taskset_hash, taskset_name, taskset_version, gate_config_json) "
+                "VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)",
+                (
+                    run_id,
+                    project_id,
+                    target_id,
+                    taskset_path,
+                    _now(),
+                    taskset_version_id,
+                    taskset_hash,
+                    taskset_name or Path(taskset_path).name,
+                    int(taskset_version),
+                    gate_config_json,
+                ),
             )
         return self.get_run(run_id) or {}
 
@@ -333,13 +392,182 @@ class Store:
             row = conn.execute("SELECT * FROM run WHERE id = ?", (run_id,)).fetchone()
         return self._run_row(row) if row is not None else None
 
-    def reassign_run_taskset(self, *, project_id: str, old_path: str, new_path: str) -> int:
+    def reassign_run_taskset(
+        self, *, project_id: str, old_path: str, new_path: str, new_name: str | None = None
+    ) -> int:
         with self._connect() as conn:
-            cursor = conn.execute(
-                "UPDATE run SET taskset_path = ? WHERE project_id = ? AND taskset_path = ?",
-                (new_path, project_id, old_path),
-            )
+            if new_name is None:
+                cursor = conn.execute(
+                    "UPDATE run SET taskset_path = ? WHERE project_id = ? AND taskset_path = ?",
+                    (new_path, project_id, old_path),
+                )
+            else:
+                cursor = conn.execute(
+                    "UPDATE run SET taskset_path = ?, taskset_name = ? WHERE project_id = ? AND taskset_path = ?",
+                    (new_path, new_name, project_id, old_path),
+                )
         return cursor.rowcount
+
+    def record_taskset_version(
+        self,
+        *,
+        project_id: str,
+        taskset_name: str,
+        content: str,
+        content_hash: str,
+        task_count: int,
+        source: str = "run",
+        note: str = "",
+    ) -> tuple[dict[str, Any], bool]:
+        """Return ``(row, created)``; identical content reuses the existing version."""
+        conn = self._connect()
+        try:
+            conn.isolation_level = None
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute(
+                "SELECT * FROM taskset_version WHERE project_id = ? AND taskset_name = ? AND content_hash = ?",
+                (project_id, taskset_name, content_hash),
+            ).fetchone()
+            if existing is not None:
+                conn.execute("COMMIT")
+                return self._taskset_version_row(existing, include_content=True), False
+            row = conn.execute(
+                "SELECT COALESCE(MAX(version), 0) + 1 AS next FROM taskset_version "
+                "WHERE project_id = ? AND taskset_name = ?",
+                (project_id, taskset_name),
+            ).fetchone()
+            version_id = f"tv_{uuid.uuid4().hex[:12]}"
+            conn.execute(
+                "INSERT INTO taskset_version "
+                "(id, project_id, taskset_name, version, content_hash, task_count, content, source, note, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    version_id,
+                    project_id,
+                    taskset_name,
+                    int(row["next"]),
+                    content_hash,
+                    int(task_count),
+                    content,
+                    source,
+                    note,
+                    _now(),
+                ),
+            )
+            inserted = conn.execute("SELECT * FROM taskset_version WHERE id = ?", (version_id,)).fetchone()
+            conn.execute("COMMIT")
+            return self._taskset_version_row(inserted, include_content=True), True
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def get_taskset_version(self, version_id: str, *, include_content: bool = True) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM taskset_version WHERE id = ?", (version_id,)).fetchone()
+        return self._taskset_version_row(row, include_content=include_content) if row is not None else None
+
+    def get_taskset_version_by_hash(
+        self, *, project_id: str, taskset_name: str, content_hash: str
+    ) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM taskset_version WHERE project_id = ? AND taskset_name = ? AND content_hash = ?",
+                (project_id, taskset_name, content_hash),
+            ).fetchone()
+        return self._taskset_version_row(row, include_content=True) if row is not None else None
+
+    def list_taskset_versions(
+        self, *, project_id: str, taskset_name: str, include_content: bool = False
+    ) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM taskset_version WHERE project_id = ? AND taskset_name = ? ORDER BY version DESC",
+                (project_id, taskset_name),
+            ).fetchall()
+        return [self._taskset_version_row(row, include_content=include_content) for row in rows]
+
+    def count_taskset_versions(self, *, project_id: str, taskset_name: str) -> int:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS count FROM taskset_version WHERE project_id = ? AND taskset_name = ?",
+                (project_id, taskset_name),
+            ).fetchone()
+        return int(row["count"])
+
+    def rename_taskset_versions(
+        self, *, project_id: str, old_name: str, new_name: str
+    ) -> dict[str, int]:
+        """Move version rows to a new taskset name, merging identical content."""
+        counts = {"moved": 0, "merged": 0, "renumbered": 0}
+        if old_name == new_name:
+            return counts
+        conn = self._connect()
+        try:
+            conn.isolation_level = None
+            conn.execute("BEGIN IMMEDIATE")
+            old_rows = conn.execute(
+                "SELECT * FROM taskset_version WHERE project_id = ? AND taskset_name = ? ORDER BY version",
+                (project_id, old_name),
+            ).fetchall()
+            existing = conn.execute(
+                "SELECT id, content_hash FROM taskset_version WHERE project_id = ? AND taskset_name = ?",
+                (project_id, new_name),
+            ).fetchall()
+            by_hash = {str(row["content_hash"]): str(row["id"]) for row in existing}
+            next_row = conn.execute(
+                "SELECT COALESCE(MAX(version), 0) AS top FROM taskset_version "
+                "WHERE project_id = ? AND taskset_name = ?",
+                (project_id, new_name),
+            ).fetchone()
+            next_version = int(next_row["top"])
+            had_existing = bool(existing)
+            for row in old_rows:
+                content_hash = str(row["content_hash"])
+                if content_hash in by_hash:
+                    conn.execute(
+                        "UPDATE run SET taskset_version_id = ? WHERE taskset_version_id = ?",
+                        (by_hash[content_hash], row["id"]),
+                    )
+                    conn.execute("DELETE FROM taskset_version WHERE id = ?", (row["id"],))
+                    counts["merged"] += 1
+                    continue
+                next_version += 1
+                if had_existing:
+                    counts["renumbered"] += 1
+                conn.execute(
+                    "UPDATE taskset_version SET taskset_name = ?, version = ? WHERE id = ?",
+                    (new_name, next_version, row["id"]),
+                )
+                by_hash[content_hash] = str(row["id"])
+                counts["moved"] += 1
+            conn.execute(
+                "UPDATE run SET taskset_name = ? WHERE project_id = ? AND taskset_version_id IN ("
+                "SELECT id FROM taskset_version WHERE project_id = ? AND taskset_name = ?)",
+                (new_name, project_id, project_id, new_name),
+            )
+            conn.execute("COMMIT")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+        return counts
+
+    def _taskset_version_row(self, row: sqlite3.Row, *, include_content: bool) -> dict[str, Any]:
+        data = dict(row)
+        if not include_content:
+            data.pop("content", None)
+        data["version"] = int(data.get("version") or 0)
+        data["task_count"] = int(data.get("task_count") or 0)
+        return data
 
     def _run_row(self, row: sqlite3.Row) -> dict[str, Any]:
         data = dict(row)
@@ -349,6 +577,14 @@ class Store:
             data["gate"] = json.loads(raw_gate)
         except (TypeError, ValueError):
             data["gate"] = {}
+        raw_snapshot = data.pop("gate_config_json", "") or ""
+        if raw_snapshot:
+            try:
+                data["gate_config"] = json.loads(raw_snapshot)
+            except (TypeError, ValueError):
+                data["gate_config"] = None
+        else:
+            data["gate_config"] = None
         return data
 
     def add_event(self, run_id: str, event_type: str, payload: dict[str, Any]) -> int:

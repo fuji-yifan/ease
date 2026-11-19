@@ -466,6 +466,7 @@ async function rerun() {
       project_id: current.project_id,
       target: target.name,
       taskset: current.taskset_path,
+      ...(current.taskset_version_id ? { taskset_version_id: current.taskset_version_id } : {}),
     });
     router.push(`/runs/${next.id}`);
   } catch (error) {
@@ -514,6 +515,9 @@ function eventTone(event: RunEvent): Tone {
       <p class="page-sub mono run-meta">
         {{ props.id }}
         <span v-if="run?.taskset_path"> · {{ run.taskset_path }}</span>
+        <span v-if="run?.taskset_version_id">
+          · v{{ run.taskset_version }} · {{ (run.taskset_hash ?? "").slice(0, 8) }}
+        </span>
       </p>
     </template>
     <template #actions>

@@ -13,6 +13,7 @@
 | 自动检测项目目录（免手写 manifest） | `POST /api/projects/detect` | 已实现 |
 | 只读 surface 列表 / 预览 | `GET /api/projects/{id}/surfaces`、`GET /api/projects/{id}/surfaces/content?path=` | 已实现 |
 | 任务集预览 | `GET /api/tasksets/preview?path=` | 已实现 |
+| 任务集快照版本 | `GET /api/projects/{id}/tasksets/{name}/versions[/{version_id}]`、`.../versions/compare?from=&to=` | 已实现 |
 | 运行评测（异步 + SSE） | `POST /api/runs`、`GET /api/runs/{id}`、`DELETE /api/runs/{id}`、`GET /api/runs/{id}/events[/stream]` | 已实现 |
 | 报告 | `GET /api/runs/{id}/report` | 已实现 |
 | 建议（含 diff） | `GET /api/runs/{id}/suggestions[?refresh=true]` | 已实现 |
@@ -267,8 +268,12 @@ POST {"mode": "rules", "limit": 12}
 
 ```json
 POST {"name": "generated.jsonl", "content": "<JSONL 文本>", "overwrite": false}
-{"data": {"path": "/root/.ease/projects/low-code-platform/tasksets/generated.jsonl", "count": 8}}
+{"data": {"path": "/root/.ease/projects/low-code-platform/tasksets/generated.jsonl", "count": 8,
+          "version_id": "tv_1a2b3c4d5e6f", "version": 2,
+          "content_hash": "<sha256>", "version_created": true}}
 ```
+
+写完文件后按实际落盘内容生成不可变快照：内容 hash 已有快照时 `version_created=false` 且 `version/id` 指向已有版本；内容变化则版本号 +1。
 
 错误：`INVALID_ARGUMENT` 400（非法名 / 同名且未开启覆盖）、`PROJECT_NOT_FOUND` 404、`WRITE_DENIED` 403（符号链接）。
 
@@ -278,20 +283,73 @@ POST {"name": "generated.jsonl", "content": "<JSONL 文本>", "overwrite": false
 
 ```json
 PATCH {"new_name": "smoke.jsonl"}
-{"data": {"name": "smoke.jsonl", "old_name": "generated.jsonl", "path": ".../smoke.jsonl"}}
+{"data": {"name": "smoke.jsonl", "old_name": "generated.jsonl", "path": ".../smoke.jsonl",
+          "versions": {"moved": 2, "merged": 0, "renumbered": 0}}}
 ```
+
+任务集快照跟着改名：目标名已有同内容快照时合并（run 改绑到保留的版本），否则按目标名重新编号。run 的 `taskset_name` 同步更新，`taskset_version_id` 不变。
 
 错误：`INVALID_ARGUMENT` 400、`PROJECT_NOT_FOUND` 404、`TASKSET_NOT_FOUND` 404、`TASKSET_EXISTS` 409。
 
 ### DELETE /api/projects/{project_id}/tasksets/{name}
 
-删除任务集文件。历史运行记录保留原始 `taskset_path`，不受影响。
+删除任务集文件。历史运行记录保留原始 `taskset_path`，不受影响；版本快照也会保留（之后仍可按版本重跑）。
 
 ```json
-{"data": {"deleted": "smoke.jsonl", "path": ".../smoke.jsonl"}}
+{"data": {"deleted": "smoke.jsonl", "path": ".../smoke.jsonl", "versions_kept": 2}}
 ```
 
 错误：`INVALID_ARGUMENT` 400、`PROJECT_NOT_FOUND` 404、`TASKSET_NOT_FOUND` 404、`WRITE_DENIED` 403（符号链接）。
+
+### GET /api/projects/{project_id}/tasksets/{name}/versions
+
+列出任务集的不可变快照（版本号倒序），不要求文件仍然存在。`file_state`：
+
+| 值 | 含义 |
+|---|---|
+| `clean` | 文件内容与某个已有快照一致（`current_version_id` 指向它） |
+| `modified` | 文件存在但内容没有对应快照 |
+| `untracked` | 文件存在且从未生成过快照 |
+| `missing` | 文件已删除，历史快照仍可查询 |
+
+```json
+{"data": {"taskset_name": "smoke.jsonl", "file_path": ".../smoke.jsonl",
+          "file_exists": true, "file_hash": "<sha256>", "file_state": "clean",
+          "version_count": 2, "latest_version_id": "tv_b", "current_version_id": "tv_b",
+          "versions": [{"id": "tv_b", "version": 2, "content_hash": "<sha256>",
+                        "task_count": 3, "source": "save", "created_at": "...",
+                        "run_count": 1, "last_run": {...}, "is_current": true}]}}
+```
+
+错误：`PROJECT_NOT_FOUND` 404、`INVALID_ARGUMENT` 400。
+
+### GET /api/projects/{project_id}/tasksets/{name}/versions/{version_id}
+
+返回单个快照的原始内容与解析后的任务。跨项目或跨任务集访问一律 404。
+
+```json
+{"data": {"id": "tv_b", "version": 2, "content": "<JSONL 文本>",
+          "tasks": [{"id": "T1"}], "errors": []}}
+```
+
+错误：`VERSION_NOT_FOUND` 404、`PROJECT_NOT_FOUND` 404。
+
+### GET /api/projects/{project_id}/tasksets/{name}/versions/compare?from=&to=
+
+按任务 `id` 做最小版本对比。`from` / `to` 可以是版本 id 或 `current`（读实时文件，文件不存在则 404）。
+
+```json
+{"data": {"from": {"id": "tv_a", "version": 1, "label": "v1", "task_count": 2},
+          "to": {"id": "current", "version": null, "label": "当前文件", "task_count": 3},
+          "summary": {"added": 1, "removed": 0, "changed": 1, "unchanged": 1,
+                      "from_total": 2, "to_total": 3},
+          "duplicate_ids": [],
+          "tasks": [{"id": "T2", "status": "changed",
+                     "changed_fields": ["input", "expected_contains"],
+                     "from": {...}, "to": {...}, "diff": "--- from\n+++ to\n..."}]}}
+```
+
+`status ∈ added|removed|changed|unchanged`；`changed_fields` 为顶层字段的排序并集；重复 `id` 以最后一次出现为准并在 `duplicate_ids` 中提示。
 
 ### POST /api/tasksets（P1）
 
@@ -349,23 +407,40 @@ PATCH {"new_name": "smoke.jsonl"}
 {"project_id": "lowcode-agent", "target": "managed", "taskset": "/path/to/tasks.jsonl"}
 ```
 
-服务端会校验项目、target 存在且任务集非空，然后立即入队并在后台线程执行。
+也可以钉住一个已有快照（文件改了/删了仍可复现）：
+
+```json
+{"project_id": "lowcode-agent", "target": "managed", "taskset_version_id": "tv_1a2b3c4d5e6f"}
+```
+
+服务端会校验项目、target 存在且任务集非空，然后立即入队并在后台线程执行。未指定版本时按文件内容自动生成/复用快照；执行只读快照内容，不再读文件。
 
 响应 `202`：
 
 ```json
 {"data": {"id": "run_20261030_090000_a1b2c3", "status": "queued",
           "project_id": "lowcode-agent", "target_id": "tgt_xxx",
-          "taskset_path": "/path/to/tasks.jsonl", "summary": {}}}
+          "taskset_path": "/path/to/tasks.jsonl",
+          "taskset_name": "tasks.jsonl", "taskset_version_id": "tv_...",
+          "taskset_version": 2, "taskset_hash": "<sha256>",
+          "gate_config": {"gate": {...}, "error": ""},
+          "taskset_version_info": {"id": "tv_...", "version": 2, "source": "run"},
+          "summary": {}}}
 ```
+
+门禁配置在创建 run 时快照进 `gate_config`，之后修改 sidecar 不影响本次判决。错误：`VERSION_NOT_FOUND` 404、`INVALID_ARGUMENT` 400（任务集不存在/为空/JSONL 有错行）、`PROJECT_NOT_FOUND` 404。
 
 ### GET /api/runs/{id}
 
 ```json
 {"data": {"id": "run_xxx", "status": "running", "summary": {},
           "report_path": "", "error": "",
-          "created_at": "...", "started_at": "...", "ended_at": null}}
+          "created_at": "...", "started_at": "...", "ended_at": null,
+          "taskset_name": "tasks.jsonl", "taskset_version_id": "tv_...",
+          "taskset_version": 2, "taskset_hash": "<sha256>"}}
 ```
+
+有版本绑定的 run 额外返回 `taskset_version_info`；旧 run 这些字段为空/缺省。
 
 完成后 `summary` 含 `total / passed / failed / skipped / avg_score / p95_duration_ms / estimated_cost_usd / task_success_rate / first_pass_success_rate / tool_calls`。
 

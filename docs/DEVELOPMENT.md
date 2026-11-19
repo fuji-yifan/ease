@@ -460,7 +460,8 @@ GET    /api/targets/{id}/health
 | `target` | id, project_id, type, lifecycle, config_json, status |
 | `taskset` | id, project_id, name, path, task_count |
 | `task` | id, taskset_id, payload_json, requires_json |
-| `run` | id, project_id, taskset_id, target_id, status, started_at, ended_at, budget_json |
+| `run` | id, project_id, taskset_id, target_id, status, started_at, ended_at, budget_json, taskset_version_id, taskset_hash, taskset_name, taskset_version, gate_config_json |
+| `taskset_version` | id, project_id, taskset_name, version, content_hash, task_count, content, source, note, created_at；`UNIQUE(project_id, taskset_name, content_hash)` 与 `UNIQUE(project_id, taskset_name, version)` |
 | `task_result` | id, run_id, task_id, status, answer, latency_ms, usage_json |
 | `check` | id, task_result_id, name, dimension, weight, passed, skipped, skip_reason, evidence, expected, actual |
 | `candidate` | id, run_id, fingerprint, title, category, status, payload_json |
@@ -468,6 +469,8 @@ GET    /api/targets/{id}/health
 | `event` | id, run_id, seq, type, payload_json, created_at |
 
 `fingerprint` 唯一索引，用于候选去重。
+
+`taskset_version` 是内容寻址的不可变快照：`content` 为原始 UTF-8 文本，`content_hash = sha256(原始字节)`；`.jsonl` 仍是编辑源，保存/开始评测时自动去重生成版本。`run` 的五列（`taskset_version_id / taskset_hash / taskset_name / taskset_version / gate_config_json`）在创建时写入后不可变，worker 优先按快照执行；旧 run 这些列为空，回退按路径读文件。迁移由 `PRAGMA table_info` 守卫，旧库启动即自动补齐并回填 `taskset_name`。
 
 ---
 
@@ -477,7 +480,7 @@ GET    /api/targets/{id}/health
 |---|---|
 | 项目列表 | 添加本地路径或已运行地址；显示 manifest 摘要 |
 | 连接配置 | 选 `external` / `managed`；managed 填启动命令；显示启动日志与健康状态 |
-| 任务集 | 上传 / 编辑 JSONL；按 `requires` 标注可达性 |
+| 任务集 | 上传 / 编辑 JSONL；版本徽标（clean / 已修改 / 已删除 / 无快照）、快照历史、版本对比、按版本重跑 |
 | 评测运行 | SSE 实时进度条、逐任务结果、skipped 显式区分 |
 | 建议中心 | 证据链、diff 预览、「影子重跑验证」按钮、验证前后对比 |
 
@@ -509,7 +512,7 @@ GET    /api/targets/{id}/health
 | M3 | `process_http` + 只读 surface 扫描 + 证据驱动的建议与 diff | 一条命令拉起本地 agent、评测并产出只读 diff | 完成 |
 | M4 | 证据挖掘 + 候选生命周期 + 影子重跑 + RAG 经验库 + MCP Server | 候选经影子重跑证实；有/无 RAG 消融对比数据 | 完成 |
 
-当前回归基线：`pytest` 315 passed / 1 skipped；前端 `vue-tsc --noEmit && vite build` 通过。
+当前回归基线：`pytest` 472 passed / 1 skipped；前端 `vitest` 7 passed、`vue-tsc --noEmit && vite build` 通过。
 
 ---
 
