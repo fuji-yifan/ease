@@ -10,6 +10,7 @@ from typing import Any
 
 from evolva.connectors.base import Capabilities, Capability, RunRequest, TargetAdapter, Trajectory
 from evolva.connectors.http_openai import TargetRequestError, request_error_hint
+from evolva.connectors.retry import RETRYABLE_HTTP_STATUS, retry_after_from_error, sleep_before_retry
 
 _BLOCKED_HOSTS = {"169.254.169.254", "metadata.google.internal"}
 _ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
@@ -204,13 +205,14 @@ class JsonHttpTarget(TargetAdapter):
                 return json.loads(raw.decode("utf-8"))
             except urllib.error.HTTPError as exc:
                 last_error = exc
-                if exc.code not in {429, 500, 502, 503, 504} or attempt >= self.max_retries:
+                if exc.code not in RETRYABLE_HTTP_STATUS or attempt >= self.max_retries:
                     detail = exc.read().decode("utf-8", errors="replace")[:500] if exc.fp else ""
                     raise TargetRequestError(
                         f"target returned HTTP {exc.code}: {detail}",
                         code=f"TARGET_HTTP_{exc.code}",
                         hint=request_error_hint(exc.code, self.api_key_env),
                     ) from exc
+                sleep_before_retry(attempt, retry_after_from_error(exc))
             except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
                 last_error = exc
                 if attempt >= self.max_retries:
@@ -219,27 +221,43 @@ class JsonHttpTarget(TargetAdapter):
                         code="TARGET_UNREACHABLE",
                         hint="无法连接接入目标，请确认服务已启动且地址、端口正确",
                     ) from exc
-            time.sleep(min(2 ** attempt, 4))
+                sleep_before_retry(attempt)
         raise TargetRequestError(f"target request failed: {last_error}")
 
     def _stream(self, body: bytes, *, timeout: int) -> list[str]:
-        request = self._build_request(self.method, self.path, body)
-        try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
-                return [line.decode("utf-8", errors="replace") for line in response]
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")[:500] if exc.fp else ""
-            raise TargetRequestError(
-                f"target returned HTTP {exc.code}: {detail}",
-                code=f"TARGET_HTTP_{exc.code}",
-                hint=request_error_hint(exc.code, self.api_key_env),
-            ) from exc
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            raise TargetRequestError(
-                f"target request failed: {exc}",
-                code="TARGET_UNREACHABLE",
-                hint="无法连接接入目标，请确认服务已启动且地址、端口正确",
-            ) from exc
+        last_error: Exception | None = None
+        for attempt in range(self.max_retries + 1):
+            received = False
+            request = self._build_request(self.method, self.path, body)
+            try:
+                with urllib.request.urlopen(request, timeout=timeout) as response:
+                    lines: list[str] = []
+                    for line in response:
+                        received = True
+                        lines.append(line.decode("utf-8", errors="replace"))
+                    return lines
+            except urllib.error.HTTPError as exc:
+                last_error = exc
+                if exc.code not in RETRYABLE_HTTP_STATUS or attempt >= self.max_retries:
+                    detail = exc.read().decode("utf-8", errors="replace")[:500] if exc.fp else ""
+                    raise TargetRequestError(
+                        f"target returned HTTP {exc.code}: {detail}",
+                        code=f"TARGET_HTTP_{exc.code}",
+                        hint=request_error_hint(exc.code, self.api_key_env),
+                    ) from exc
+                sleep_before_retry(attempt, retry_after_from_error(exc))
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                last_error = exc
+                # Replaying an SSE response after any line was consumed could
+                # duplicate events, so only retry failures before the first line.
+                if received or attempt >= self.max_retries:
+                    raise TargetRequestError(
+                        f"target request failed: {exc}",
+                        code="TARGET_UNREACHABLE",
+                        hint="无法连接接入目标，请确认服务已启动且地址、端口正确",
+                    ) from exc
+                sleep_before_retry(attempt)
+        raise TargetRequestError(f"target request failed: {last_error}")
 
     def _request(self, method: str, path: str, body: bytes | None, *, timeout: int) -> tuple[bytes, dict[str, str]]:
         request = self._build_request(method, path, body)
