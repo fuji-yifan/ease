@@ -31,6 +31,50 @@ def _now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
+def _usage_tokens(result: Any) -> int:
+    usage = result.usage or {}
+    prompt = int(usage.get("input_tokens", usage.get("prompt_tokens", 0)) or 0)
+    completion = int(usage.get("output_tokens", usage.get("completion_tokens", 0)) or 0)
+    return prompt + completion
+
+
+def _budget_limit(budget: dict[str, Any], attempted: int, results: list[Any], elapsed_s: float) -> str:
+    """Return the exhausted budget key, or an empty string."""
+    if not budget:
+        return ""
+    if budget.get("max_tasks") is not None and attempted >= int(budget["max_tasks"]):
+        return "max_tasks"
+    if budget.get("max_duration_s") is not None and elapsed_s >= float(budget["max_duration_s"]):
+        return "max_duration_s"
+    if budget.get("max_total_tokens") is not None and sum(_usage_tokens(r) for r in results) >= int(budget["max_total_tokens"]):
+        return "max_total_tokens"
+    if budget.get("max_cost_usd") is not None and sum(float(r.estimated_cost_usd) for r in results) >= float(budget["max_cost_usd"]):
+        return "max_cost_usd"
+    return ""
+
+
+def _budget_state(
+    budget: dict[str, Any],
+    attempted: int,
+    results: list[Any],
+    elapsed_s: float,
+    exhausted_by: str,
+    skipped_tasks: int,
+) -> dict[str, Any]:
+    return {
+        "limits": budget,
+        "used": {
+            "tasks": attempted,
+            "duration_s": round(elapsed_s, 3),
+            "total_tokens": sum(_usage_tokens(r) for r in results),
+            "cost_usd": round(sum(float(r.estimated_cost_usd) for r in results), 6),
+        },
+        "exhausted": bool(exhausted_by),
+        "exhausted_by": exhausted_by,
+        "skipped_tasks": skipped_tasks,
+    }
+
+
 class RunWorker:
     """Execute clinic runs off the request thread and stream progress as events."""
 
@@ -55,17 +99,52 @@ class RunWorker:
         with self._lock:
             return run_id in self._cancelled
 
+    def recover(self) -> None:
+        """Close runs left non-terminal by a previous process (service restart)."""
+        for run in self.store.list_active_runs():
+            message = "EASE restarted before the run finished"
+            self.store.update_run(run["id"], status="error", error=message, ended_at=_now())
+            self._emit(run["id"], "error", {"run_id": run["id"], "message": message})
+
+    def _cleanup(self, run_id: str) -> None:
+        with self._lock:
+            self._threads.pop(run_id, None)
+            self._cancelled.discard(run_id)
+
     def _emit(self, run_id: str, event_type: str, payload: dict[str, Any]) -> None:
         self.store.add_event(run_id, event_type, payload)
+
+    def _emit_task_done(self, run_id: str, result: Any, attribution: str = "") -> None:
+        failed_checks = [
+            str(check.get("name", ""))
+            for check in (result.score_report or {}).get("checks", [])
+            if not check.get("passed") and not check.get("skipped")
+        ]
+        self._emit(
+            run_id,
+            "task_done",
+            {
+                "task_id": result.id,
+                "status": "skipped" if result.skipped else ("passed" if result.passed else "failed"),
+                "score": result.score,
+                "duration_ms": result.duration_ms,
+                "skip_reason": result.skip_reason,
+                "failed_checks": failed_checks,
+                "attribution": attribution,
+                "vetoed": bool((result.score_report or {}).get("vetoes")),
+            },
+        )
 
     def _execute(self, run_id: str) -> None:
         run = self.store.get_run(run_id)
         if run is None:
+            self._cleanup(run_id)
             return
         project = self.store.get_project(run["project_id"])
         target_row = self.store.get_target(run["target_id"])
         if project is None or target_row is None:
             self._fail(run_id, "project or target is missing")
+            self._cleanup(run_id)
             return
         self.store.update_run(run_id, status="preparing", started_at=_now())
         adapter = None
@@ -96,37 +175,66 @@ class RunWorker:
             report_dir = self.clinic_home / "projects" / project["id"] / "reports"
             harness = EvalHarness(AgentConfig(root=spec.root, eval_results_dir=report_dir), target=adapter)
             self.store.update_run(run_id, status="running")
+            budget = dict(run.get("budget") or {})
+            budget_started = time.monotonic()
+            attempted = 0
+            budget_exhausted_by = ""
+            budget_skipped = 0
             results = []
-            for task in tasks:
+            for index, task in enumerate(tasks):
                 if self.is_cancelled(run_id):
                     self.store.update_run(run_id, status="cancelled", ended_at=_now())
                     self._emit(run_id, "run_cancelled", {"run_id": run_id})
                     return
+                limit = _budget_limit(budget, attempted, results, time.monotonic() - budget_started)
+                if limit:
+                    budget_exhausted_by = limit
+                    remaining = tasks[index:]
+                    budget_skipped = len(remaining)
+                    exhausted_at = _budget_state(
+                        budget,
+                        attempted,
+                        results,
+                        time.monotonic() - budget_started,
+                        budget_exhausted_by,
+                        budget_skipped,
+                    )
+                    self._emit(
+                        run_id,
+                        "budget_exhausted",
+                        {
+                            "run_id": run_id,
+                            "exhausted_by": budget_exhausted_by,
+                            "limits": budget,
+                            "used": exhausted_at["used"],
+                            "skipped_tasks": budget_skipped,
+                        },
+                    )
+                    for skipped_task in remaining:
+                        result = harness.skipped_result(skipped_task, f"budget:{budget_exhausted_by}")
+                        results.append(result)
+                        self._emit_task_done(run_id, result)
+                    break
                 task_id = str(task.get("id", "unnamed"))
                 self._emit(run_id, "task_started", {"task_id": task_id})
                 result = harness.run_task(task)
+                attempted += 1
                 results.append(result)
-                failed_checks = [
-                    str(check.get("name", ""))
-                    for check in (result.score_report or {}).get("checks", [])
-                    if not check.get("passed") and not check.get("skipped")
-                ]
                 verdict = attribute_task(task, result)
-                self._emit(
-                    run_id,
-                    "task_done",
-                    {
-                        "task_id": result.id,
-                        "status": "skipped" if result.skipped else ("passed" if result.passed else "failed"),
-                        "score": result.score,
-                        "duration_ms": result.duration_ms,
-                        "skip_reason": result.skip_reason,
-                        "failed_checks": failed_checks,
-                        "attribution": verdict["category"],
-                        "vetoed": bool((result.score_report or {}).get("vetoes")),
-                    },
+                self._emit_task_done(run_id, result, str(verdict["category"]))
+            if budget:
+                budget_state = _budget_state(
+                    budget,
+                    attempted,
+                    results,
+                    time.monotonic() - budget_started,
+                    budget_exhausted_by,
+                    budget_skipped,
                 )
             payload = harness.report_payload(results, name=display_name)
+            if budget:
+                payload["budget"] = budget_state
+                payload["summary"]["budget"] = budget_state
             payload["target_name"] = target_row["name"]
             payload["taskset"] = {
                 "name": taskset_name,
@@ -182,6 +290,7 @@ class RunWorker:
         finally:
             if adapter is not None:
                 adapter.close()
+            self._cleanup(run_id)
 
     def _content_for_run(self, run: dict[str, Any]) -> tuple[str | None, str]:
         version_id = run.get("taskset_version_id") or ""

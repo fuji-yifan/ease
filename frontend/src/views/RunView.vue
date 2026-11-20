@@ -258,6 +258,22 @@ const summary = computed(() => {
   };
 });
 
+const BUDGET_LABELS: Record<string, string> = {
+  max_tasks: "任务数上限",
+  max_duration_s: "运行时长上限",
+  max_total_tokens: "Token 上限",
+  max_cost_usd: "费用上限",
+};
+
+const budgetState = computed(() => {
+  const state = report.value?.summary?.budget ?? run.value?.summary?.budget;
+  return state?.exhausted ? state : null;
+});
+
+const budgetLabel = computed(() =>
+  budgetState.value?.exhausted_by ? (BUDGET_LABELS[budgetState.value.exhausted_by] ?? budgetState.value.exhausted_by) : "预算",
+);
+
 const passRate = computed(() => {
   const { total, passed } = summary.value;
   return total > 0 ? Math.round((passed / total) * 100) : 0;
@@ -590,6 +606,13 @@ function eventTone(event: RunEvent): Tone {
           · 平均分 {{ summary.avgScore }} · 失败 {{ summary.failed }} 个 · 能力缺失跳过
           {{ summary.skipped }} 个。
         </p>
+        <VaAlert v-if="budgetState" color="warning" border="left" class="budget-alert">
+          <p>
+            预算耗尽：{{ budgetLabel }}<template v-if="budgetState.skipped_tasks">
+              · 跳过 {{ budgetState.skipped_tasks }} 个任务</template
+            >。本次评测已正常结束，报告仅覆盖已执行的任务。
+          </p>
+        </VaAlert>
       </div>
       <div class="mini-stats">
         <div class="mini-stat">
@@ -842,6 +865,14 @@ function eventTone(event: RunEvent): Tone {
 .run-summary__body {
   flex: 1;
   min-width: 0;
+}
+
+.budget-alert {
+  margin-top: 12px;
+}
+
+.budget-alert p {
+  margin: 0;
 }
 
 .run-summary__title {

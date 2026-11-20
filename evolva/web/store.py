@@ -141,6 +141,15 @@ def _now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
+class RunBusyError(RuntimeError):
+    """Raised when a target already has a queued/preparing/running run."""
+
+    def __init__(self, target_id: str, run_id: str = ""):
+        super().__init__(f"target already has an active run: {target_id}")
+        self.target_id = target_id
+        self.run_id = run_id
+
+
 def _row(row: sqlite3.Row | None) -> dict[str, Any] | None:
     return dict(row) if row is not None else None
 
@@ -179,6 +188,7 @@ _RUN_COLUMNS: tuple[tuple[str, str], ...] = (
     ("taskset_name", "TEXT NOT NULL DEFAULT ''"),
     ("taskset_version", "INTEGER NOT NULL DEFAULT 0"),
     ("gate_config_json", "TEXT NOT NULL DEFAULT ''"),
+    ("budget_json", "TEXT NOT NULL DEFAULT '{}'"),
 )
 
 
@@ -195,6 +205,27 @@ def _migrate_run(conn: sqlite3.Connection) -> None:
             "UPDATE run SET taskset_name = ? WHERE id = ?",
             (Path(row["taskset_path"]).name, row["id"]),
         )
+    # Only one active run per target may exist. Older databases could contain
+    # duplicates created before this guard; keep the newest and close the rest
+    # so the partial unique index below can be created.
+    active = conn.execute(
+        "SELECT id, target_id FROM run WHERE status IN ('queued','preparing','running') "
+        "ORDER BY created_at DESC, id DESC"
+    ).fetchall()
+    seen_targets: set[str] = set()
+    for row in active:
+        target_id = str(row["target_id"])
+        if target_id in seen_targets:
+            conn.execute(
+                "UPDATE run SET status = 'error', error = ? WHERE id = ?",
+                ("superseded by an active run after upgrade", row["id"]),
+            )
+        else:
+            seen_targets.add(target_id)
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS run_active_target ON run(target_id) "
+        "WHERE status IN ('queued','preparing','running')"
+    )
 
 
 def _migrate_experience(conn: sqlite3.Connection) -> None:
@@ -348,27 +379,47 @@ class Store:
         taskset_name: str = "",
         taskset_version: int = 0,
         gate_config_json: str = "",
+        budget_json: str = "{}",
     ) -> dict[str, Any]:
         run_id = f"run_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
         with self._connect() as conn:
-            conn.execute(
-                "INSERT INTO run (id, project_id, target_id, taskset_path, status, created_at, "
-                "taskset_version_id, taskset_hash, taskset_name, taskset_version, gate_config_json) "
-                "VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)",
-                (
-                    run_id,
-                    project_id,
-                    target_id,
-                    taskset_path,
-                    _now(),
-                    taskset_version_id,
-                    taskset_hash,
-                    taskset_name or Path(taskset_path).name,
-                    int(taskset_version),
-                    gate_config_json,
-                ),
-            )
+            try:
+                conn.execute(
+                    "INSERT INTO run (id, project_id, target_id, taskset_path, status, created_at, "
+                    "taskset_version_id, taskset_hash, taskset_name, taskset_version, gate_config_json, "
+                    "budget_json) VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        run_id,
+                        project_id,
+                        target_id,
+                        taskset_path,
+                        _now(),
+                        taskset_version_id,
+                        taskset_hash,
+                        taskset_name or Path(taskset_path).name,
+                        int(taskset_version),
+                        gate_config_json,
+                        budget_json,
+                    ),
+                )
+            except sqlite3.IntegrityError:
+                active = conn.execute(
+                    "SELECT id FROM run WHERE target_id = ? "
+                    "AND status IN ('queued','preparing','running') LIMIT 1",
+                    (target_id,),
+                ).fetchone()
+                if active is None:
+                    raise
+                raise RunBusyError(target_id, str(active["id"])) from None
         return self.get_run(run_id) or {}
+
+    def list_active_runs(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM run WHERE status IN ('queued','preparing','running') "
+                "ORDER BY created_at ASC"
+            ).fetchall()
+        return [self._run_row(row) for row in rows]
 
     def update_run(self, run_id: str, **fields: Any) -> None:
         allowed = {"status", "report_path", "summary_json", "gate_json", "error", "started_at", "ended_at"}
@@ -585,6 +636,10 @@ class Store:
                 data["gate_config"] = None
         else:
             data["gate_config"] = None
+        try:
+            data["budget"] = json.loads(data.pop("budget_json", "") or "{}")
+        except (TypeError, ValueError):
+            data["budget"] = {}
         return data
 
     def add_event(self, run_id: str, event_type: str, payload: dict[str, Any]) -> int:

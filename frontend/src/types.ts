@@ -94,6 +94,13 @@ export interface SurfaceScanResult {
   truncated?: boolean;
 }
 
+export interface RunBudget {
+  max_tasks?: number | null;
+  max_duration_s?: number | null;
+  max_total_tokens?: number | null;
+  max_cost_usd?: number | null;
+}
+
 export type RunStatus = "queued" | "preparing" | "running" | "finished" | "error" | "cancelled";
 
 export interface Run {
@@ -115,6 +122,15 @@ export interface Run {
   taskset_hash?: string;
   gate_config?: { gate: GateConfig | null; error: string } | null;
   taskset_version_info?: TasksetVersionInfo | null;
+  budget?: RunBudget;
+}
+
+export interface RunBudgetState {
+  limits?: RunBudget;
+  used?: Record<string, number>;
+  exhausted?: boolean;
+  exhausted_by?: string;
+  skipped_tasks?: number;
 }
 
 export interface TasksetVersionInfo {
@@ -209,6 +225,7 @@ export interface RunSummary {
   estimated_cost_usd?: number;
   dimensions?: Record<string, number>;
   risk_vetoes?: number;
+  budget?: RunBudgetState;
   [key: string]: unknown;
 }
 

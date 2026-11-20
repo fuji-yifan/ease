@@ -28,6 +28,7 @@ import { useEaseStore } from "../stores/ease";
 import type {
   Anchor,
   Project,
+  RunBudget,
   SurfaceFile,
   SurfaceListing,
   Target,
@@ -229,7 +230,14 @@ function targetStatusTone(target: Target): ChipTone {
   return "info";
 }
 
-const form = reactive({ target: "", taskset: "" });
+const form = reactive({
+  target: "",
+  taskset: "",
+  max_tasks: "",
+  max_duration_s: "",
+  max_total_tokens: "",
+  max_cost_usd: "",
+});
 
 const selectedTarget = computed(
   () => project.value?.targets.find((item) => item.name === form.target) ?? null,
@@ -351,6 +359,27 @@ async function openSurface(file: SurfaceFile) {
   }
 }
 
+// undefined = no budget, null = invalid (already reported to the user).
+function buildBudget(): RunBudget | undefined | null {
+  const budget: RunBudget = {};
+  const fields: [keyof RunBudget, string][] = [
+    ["max_tasks", form.max_tasks],
+    ["max_duration_s", form.max_duration_s],
+    ["max_total_tokens", form.max_total_tokens],
+    ["max_cost_usd", form.max_cost_usd],
+  ];
+  for (const [key, raw] of fields) {
+    if (raw.trim() === "") continue;
+    const value = Number(raw);
+    if (Number.isNaN(value) || value < 0) {
+      toast.error("预算必须是大于等于 0 的数字，留空表示不限制");
+      return null;
+    }
+    budget[key] = value;
+  }
+  return Object.keys(budget).length ? budget : undefined;
+}
+
 function anchorCount(path: string): string {
   if (anchorScan.count < 0) return "—";
   return String(anchorsByPath.value[path]?.length ?? 0);
@@ -390,12 +419,15 @@ async function startRun() {
     toast.warning("请选择任务集");
     return;
   }
+  const budget = buildBudget();
+  if (budget === null) return;
   starting.value = true;
   try {
     const run = await createRun({
       project_id: project.value.id,
       target: form.target,
       taskset: form.taskset,
+      ...(budget ? { budget } : {}),
     });
     store.rememberProjectTaskset(project.value.id, form.taskset);
     router.push(`/runs/${run.id}`);
@@ -633,6 +665,29 @@ safety:
             />
           </label>
         </div>
+        <AppCollapse title="高级预算（可选）" class="block-gap">
+          <div class="budget-form">
+            <label class="field">
+              <span class="field__label">最多任务数</span>
+              <VaInput v-model="form.max_tasks" type="number" min="0" placeholder="不限" />
+            </label>
+            <label class="field">
+              <span class="field__label">最长运行时间（秒）</span>
+              <VaInput v-model="form.max_duration_s" type="number" min="0" placeholder="不限" />
+            </label>
+            <label class="field">
+              <span class="field__label">Token 上限</span>
+              <VaInput v-model="form.max_total_tokens" type="number" min="0" placeholder="不限" />
+            </label>
+            <label class="field">
+              <span class="field__label">费用上限（USD）</span>
+              <VaInput v-model="form.max_cost_usd" type="number" min="0" step="0.01" placeholder="不限" />
+            </label>
+          </div>
+          <p class="page-sub muted hint">
+            留空表示不限制。任一上限命中后，剩余任务标记为 skipped，本次评测仍会正常结束并产出部分报告。
+          </p>
+        </AppCollapse>
         <VaAlert
           v-if="selectedHealth && !selectedHealth.healthy"
           :title="`接入目标不可达：${selectedHealth.detail || '连接失败'}`"
@@ -828,6 +883,13 @@ safety:
   overflow: auto;
 }
 
+.budget-form {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 16px;
+  padding: 4px 0;
+}
+
 .anchor-list {
   margin-top: 16px;
   max-height: 220px;
@@ -851,7 +913,8 @@ safety:
 @media (max-width: 767px) {
   .detail-grid,
   .run-form,
-  .target-form {
+  .target-form,
+  .budget-form {
     grid-template-columns: 1fr;
   }
 }

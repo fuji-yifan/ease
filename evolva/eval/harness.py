@@ -262,6 +262,10 @@ class EvalHarness:
             history.append({"role": "assistant", "content": last.answer})
         return tool_logs, last
 
+    def skipped_result(self, task: dict[str, Any], reason: str) -> EvalResult:
+        """Build a skipped EvalResult for callers enforcing external budgets."""
+        return self._skipped_result(task, time.time(), reason)
+
     def _skipped_result(self, task: dict[str, Any], started: float, reason: str) -> EvalResult:
         return EvalResult(
             id=str(task.get("id", "unnamed")),

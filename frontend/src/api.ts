@@ -14,6 +14,7 @@ import type {
   Report,
   RollbackResult,
   Run,
+  RunBudget,
   RunEvent,
   Suggestion,
   SurfaceListing,
@@ -279,6 +280,7 @@ export function createRun(input: {
   target: string;
   taskset?: string;
   taskset_version_id?: string;
+  budget?: RunBudget;
 }): Promise<Run> {
   return request<Run>("/api/runs", { method: "POST", body: JSON.stringify(input) });
 }

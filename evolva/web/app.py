@@ -43,7 +43,7 @@ from evolva.web.service import (
     suggestions_for_run,
     verify_candidate_by_id,
 )
-from evolva.web.store import Store
+from evolva.web.store import RunBusyError, Store
 from evolva.web.targets import (
     TargetSupervisor,
     TargetValidationError,
@@ -61,11 +61,19 @@ class ProjectIn(BaseModel):
     path: str
 
 
+class RunBudget(BaseModel):
+    max_tasks: int | None = Field(default=None, ge=0)
+    max_duration_s: float | None = Field(default=None, ge=0)
+    max_total_tokens: int | None = Field(default=None, ge=0)
+    max_cost_usd: float | None = Field(default=None, ge=0)
+
+
 class RunIn(BaseModel):
     project_id: str
     target: str
     taskset: str = ""
     taskset_version_id: str = ""
+    budget: RunBudget | None = None
 
 
 class ScanIn(BaseModel):
@@ -303,6 +311,7 @@ def create_app(*, db_path: str | Path | None = None, clinic_home: str | Path | N
     store = Store(resolve_db_path(home, db_path))
     worker = RunWorker(store, home)
     change_worker = ChangeEvalWorker(store, home)
+    worker.recover()
     change_worker.recover()
     supervisor = TargetSupervisor(store, home)
     store.reset_target_statuses()
@@ -920,16 +929,29 @@ def create_app(*, db_path: str | Path | None = None, clinic_home: str | Path | N
             preflight_target(target)
         except TargetValidationError as exc:
             raise HTTPException(409, detail={"code": exc.code, "message": str(exc)}) from exc
-        run = store.create_run(
-            project_id=project["id"],
-            target_id=target["id"],
-            taskset_path=str(taskset),
-            taskset_version_id=version_id,
-            taskset_hash=content_hash_value,
-            taskset_name=taskset_name,
-            taskset_version=version_number,
-            gate_config_json=json.dumps(gate_snapshot, ensure_ascii=False),
-        )
+        budget_payload = body.budget.model_dump(exclude_none=True) if body.budget else {}
+        try:
+            run = store.create_run(
+                project_id=project["id"],
+                target_id=target["id"],
+                taskset_path=str(taskset),
+                taskset_version_id=version_id,
+                taskset_hash=content_hash_value,
+                taskset_name=taskset_name,
+                taskset_version=version_number,
+                gate_config_json=json.dumps(gate_snapshot, ensure_ascii=False),
+                budget_json=json.dumps(budget_payload, ensure_ascii=False),
+            )
+        except RunBusyError as exc:
+            raise HTTPException(
+                409,
+                detail={
+                    "code": "RUN_BUSY",
+                    "message": f"target already has an active run: {body.target}",
+                    "target_id": exc.target_id,
+                    "active_run_id": exc.run_id,
+                },
+            ) from exc
         worker.start(run["id"])
         return ok(_enrich_run(store, store.get_run(run["id"])))
 

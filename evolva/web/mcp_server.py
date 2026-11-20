@@ -10,7 +10,7 @@ from evolva.compat import resolve_db_path, resolve_home
 from evolva.project.manifest import ProjectSpec
 from evolva.project.taskset_gen import LLMGenerationError, generate_tasks
 from evolva.web.service import suggestions_for_run, verify_candidate_by_id
-from evolva.web.store import Store
+from evolva.web.store import RunBusyError, Store
 from evolva.web.worker import RunWorker, load_tasks
 
 PROTOCOL_VERSION = "2024-11-05"
@@ -164,7 +164,12 @@ class ClinicMCPServer:
             raise ValueError(f"unknown target: {target_name}")
         if not load_tasks(taskset):
             raise ValueError("taskset is empty")
-        run = self.store.create_run(project_id=project_id, target_id=target["id"], taskset_path=str(taskset))
+        try:
+            run = self.store.create_run(
+                project_id=project_id, target_id=target["id"], taskset_path=str(taskset)
+            )
+        except RunBusyError as exc:
+            raise ValueError(f"target already has an active run: {target_name}") from exc
         self.worker.start(run["id"])
         if not bool(arguments.get("wait", True)):
             return self.store.get_run(run["id"])
