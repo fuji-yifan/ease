@@ -101,6 +101,9 @@ evolva run --project ~/.ease/projects/my-agent/project.yaml \
 #   <run>.json             评测报告
 #   <run>.suggestions.json 建议候选（含 unified diff；默认不写回）
 
+# 可选：把已声明的 surface 切成确定性章节锚点（file:line 区间，建议页可直接定位章节）
+# evolva project scan --project ~/.ease/projects/my-agent/project.yaml --max-anchors 100 --json
+
 # 5. 作为 MCP stdio Server 挂到任意 MCP 客户端
 evolva mcp-server
 ```

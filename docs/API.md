@@ -1,6 +1,6 @@
 # EASE API 契约
 
-> 版本：v1.1
+> 版本：v1.2
 > Base URL：`http://127.0.0.1:8787/api`
 > 数据格式：JSON（UTF-8）；流式事件使用 SSE。
 
@@ -14,15 +14,18 @@
 | 只读 surface 列表 / 预览 | `GET /api/projects/{id}/surfaces`、`GET /api/projects/{id}/surfaces/content?path=` | 已实现 |
 | 任务集预览 | `GET /api/tasksets/preview?path=` | 已实现 |
 | 任务集快照版本 | `GET /api/projects/{id}/tasksets/{name}/versions[/{version_id}]`、`.../versions/compare?from=&to=` | 已实现 |
-| 运行评测（异步 + SSE） | `POST /api/runs`、`GET /api/runs/{id}`、`DELETE /api/runs/{id}`、`GET /api/runs/{id}/events[/stream]` | 已实现 |
+| 任务集门禁 | `GET/PUT/DELETE /api/projects/{id}/tasksets/{name}/gate` | 已实现 |
+| 运行评测（异步 + SSE + 预算） | `POST /api/runs`、`GET /api/runs/{id}`、`DELETE /api/runs/{id}`、`GET /api/runs/{id}/events[/stream]` | 已实现 |
+| 运行历史（最近通过率） | `GET /api/runs?project_id=&taskset=&limit=` | 已实现 |
 | 报告 | `GET /api/runs/{id}/report` | 已实现 |
-| 建议（含 diff） | `GET /api/runs/{id}/suggestions[?refresh=true]` | 已实现 |
-| 项目扫描锚点 | `POST /api/projects/{id}/scan` | P1 |
-| 在线增删 target / 启停 | `/api/projects/{id}/targets`、`/api/targets/{id}/up|down|health` | P1 |
+| badcase 归因 | `GET /api/runs/{id}/attribution` | 已实现 |
+| 建议（含 diff 与章节锚点） | `GET /api/runs/{id}/suggestions[?refresh=true]` | 已实现 |
+| 项目扫描锚点 | `POST /api/projects/{id}/scan` | 已实现 |
+| 在线增删 / 改 target、启停与健康 | `/api/projects/{id}/targets`、`PATCH/DELETE /api/targets/{id}`、`/api/targets/{id}/up|down|health` | 已实现 |
 | 任务集持久化 | `POST /api/tasksets`、`GET /api/tasksets/{id}` | P1 |
 | 候选生命周期 / 影子验证 / 导出 | `/api/candidates/*` | 已实现（M4） |
 | 受控写回 / 变更记录 / 快照回退 / 重新评测 | `POST /api/candidates/{id}/apply`、`GET /api/projects/{id}/changes`、`GET /api/changes/{id}`、`POST /api/changes/{id}/rollback`、`POST /api/changes/{id}/evaluate` | 已实现 |
-| RAG 经验库 / 消融对比 | `GET /api/projects/{id}/experience`、`POST /api/runs/{id}/ablation` | 已实现（M4） |
+| RAG 经验库（跨项目 + CRUD + 合并）/ 消融对比 | `GET /api/experience[?project_id=&q=&status=&kind=&tag=&scope=&limit=]`、`POST/PATCH/DELETE /api/experience/{id}`、`POST /api/experience/{id}/merge`、`POST /api/runs/{id}/ablation` | 已实现 |
 | MCP Server | `evolva mcp-server`（stdio） | 已实现（M4） |
 
 ---
@@ -146,22 +149,34 @@
 
 `path` 越界、绝对路径或命中 `safety.deny_paths` 时返回 `INVALID_ARGUMENT`。
 
-### POST /api/projects/{id}/scan（P1）
+### POST /api/projects/{id}/scan
 
-只读扫描，返回锚点。
+只读扫描全部可读 surface，按 heading（Markdown）或段落切出**确定性锚点**（`file:line` 区间），用于定位建议对应的章节。请求体可选 `{"max_anchors": 100}` 控制总锚点上限（超出即 `truncated=true`）。
+
+响应：
 
 ```json
-{"data": {"anchors": [
-  {"file": "skills/form-designer.skill.md", "line_start": 1, "line_end": 48,
-   "selector": "h1#form-designer", "content_hash": "sha256:..."}
-]}}
+{"data": {"project_id": "lowcode-agent",
+  "surfaces": {"prompt": ["prompts/*.md"]},
+  "files": [{"key": "prompt", "path": "prompts/system.md", "sha256": "<sha256>",
+             "lines": 120,
+             "anchors": [{"key": "prompt", "file": "prompts/system.md",
+                          "line_start": 1, "line_end": 48,
+                          "selector": "h1#form-designer",
+                          "slug": "form-designer", "title": "Form Designer",
+                          "level": 1, "content_hash": "sha256:..."}]}],
+  "anchor_count": 42, "truncated": false}}
 ```
+
+锚点字段：`selector`（`hN#slug` 或 `para:N`）、`slug`（去内联 Markdown + 起 slug 化，重名加 `-2`）、`line_start/line_end`（1 起始闭区间）。Markdown 跳过 YAML frontmatter 与围栏代码块内标题；非 Markdown 文件退化为段落锚点。
+
+错误：`PROJECT_NOT_FOUND` 404、`INVALID_ARGUMENT` 400（manifest 缺失/非法）。
 
 ---
 
-## 3. 目标管理（P1）
+## 3. 目标管理
 
-> 当前 target 由 `project.yaml` 声明并在注册项目时写入 SQLite，暂不支持在线增删或启停。
+> 在线增删/改 target 与启停已支持。target 仅服务于本项目；`POST /api/projects/{id}/targets` 写入当前项目，`PATCH/DELETE /api/targets/{id}` 按 id 操作。
 
 ### POST /api/projects/{id}/targets
 
@@ -200,6 +215,21 @@
 {"data": {"id": "tgt_xxx", "type": "process_http", "lifecycle": "managed",
           "caps": ["run"], "status": "stopped"}}
 ```
+
+`type` 支持 `evolva_native`（内置）、`process_http`（托管）、`http_openai`、`http_json`（外部）。`lifecycle ∈ managed|external`：managed 由 EASE 托管启停，external 是你自己起的服务。错误：`PROJECT_NOT_FOUND` 404、`INVALID_ARGUMENT` 400（配置/类型非法）、`TARGET_NAME_TAKEN` 409。
+
+### PATCH /api/targets/{id}
+
+局部更新 target：可改 `name` / `type` / `config`（均可选）。名称冲突返回 `TARGET_NAME_TAKEN` 409；配置非法返回 `INVALID_ARGUMENT` 400。
+
+### DELETE /api/targets/{id}（危险）
+
+```json
+{"data": {"id": "tgt_xxx", "name": "local_http", "deleted": true}}
+```
+
+- 运行中返回 409 `TARGET_RUNNING`（先 `down` 再删）。
+- 已有评测记录返回 409 `TARGET_IN_USE`（保留以便历史 run 追溯，不强制删除）。
 
 ### POST /api/targets/{id}/up
 
@@ -301,6 +331,33 @@ PATCH {"new_name": "smoke.jsonl"}
 
 错误：`INVALID_ARGUMENT` 400、`PROJECT_NOT_FOUND` 404、`TASKSET_NOT_FOUND` 404、`WRITE_DENIED` 403（符号链接）。
 
+### GET /api/projects/{project_id}/tasksets/{name}/gate
+
+读取门禁配置（sidecar `<taskset>.jsonl.meta.json`）。返回当前配置与默认值；未配置时 `gate: null`。
+
+```json
+{"data": {"name": "smoke.jsonl", "path": ".../smoke.jsonl.meta.json",
+          "gate": {"strict": false, "min_pass_rate": 0.8, "min_score": null,
+                   "max_p95_ms": null, "max_cost_usd": null,
+                   "no_regression": false, "baseline": "", "tags": [],
+                   "tag_mode": "any", "risk_veto": true},
+          "defaults": {...}}}
+```
+
+### PUT /api/projects/{project_id}/tasksets/{name}/gate
+
+整体覆盖门禁配置；空缺字段用默认值补全。字段同 `GateConfig`：`strict`、`min_pass_rate`、`min_score`、`max_p95_ms`、`max_cost_usd`、`no_regression`、`baseline`、`tags`、`tag_mode`（`any|all`）、`risk_veto`。`risk_veto` 为 true 时风险维度判定（rubric safety veto）会直接否决本次评测。传越界值 / 组合非法（如空门禁 + `no_regression`）返回 400 `INVALID_GATE`；全部字段送到默认值时清空 sidecar。
+
+门禁只在提交评测的瞬间生效（与 run 一起快照），之后修改 sidecar 不影响已创建的 run。`GET` 失败时 `{"gate": null, "error": "..."}`。
+
+### DELETE /api/projects/{project_id}/tasksets/{name}/gate
+
+```json
+{"data": {"name": "smoke.jsonl", "deleted": true}}
+```
+
+删除 sidecar，门禁回到全默认（不设门禁）。
+
 ### GET /api/projects/{project_id}/tasksets/{name}/versions
 
 列出任务集的不可变快照（版本号倒序），不要求文件仍然存在。`file_state`：
@@ -401,6 +458,19 @@ PATCH {"new_name": "smoke.jsonl"}
 
 ## 5. 评测运行
 
+### GET /api/runs?project_id=&taskset=&limit=
+
+运行历史（倒序），可选按项目与任务集过滤、限制条数（默认 50，上限 200）。用于任务集列表展示「最近通过率 / 运行状态」。
+
+```json
+{"data": [{"id": "run_xxx", "status": "finished", "project_id": "lowcode-agent",
+           "target_id": "tgt_xxx", "taskset_path": ".../smoke.jsonl",
+           "summary": {"total": 20, "passed": 18, "failed": 1, "skipped": 1},
+           "created_at": "...", "started_at": "...", "ended_at": "..."}]}
+```
+
+`taskset` 按路径解析规范化后对拍，传文件名也可命中。错误：`PROJECT_NOT_FOUND` 404。
+
 ### POST /api/runs
 
 ```json
@@ -412,6 +482,15 @@ PATCH {"new_name": "smoke.jsonl"}
 ```json
 {"project_id": "lowcode-agent", "target": "managed", "taskset_version_id": "tv_1a2b3c4d5e6f"}
 ```
+
+可选预算：任一上限命中后剩余任务标记为 `skipped`，评测正常结束并产出部分报告（报告带 budget 状态）。
+
+```json
+{"project_id": "lowcode-agent", "target": "managed", "taskset": "/path/to/tasks.jsonl",
+ "budget": {"max_tasks": 10, "max_duration_s": 3600, "max_total_tokens": 50000, "max_cost_usd": 1.0}}
+```
+
+`budget` 字段均可选：`max_tasks`（最多执行任务数）、`max_duration_s`（总时长秒）、`max_total_tokens`（usage 输入+输出 token 总和）、`max_cost_usd`；取 `0` 或无字段即不限上限。
 
 服务端会校验项目、target 存在且任务集非空，然后立即入队并在后台线程执行。未指定版本时按文件内容自动生成/复用快照；执行只读快照内容，不再读文件。
 
@@ -425,10 +504,14 @@ PATCH {"new_name": "smoke.jsonl"}
           "taskset_version": 2, "taskset_hash": "<sha256>",
           "gate_config": {"gate": {...}, "error": ""},
           "taskset_version_info": {"id": "tv_...", "version": 2, "source": "run"},
-          "summary": {}}}
+          "budget": {"max_tasks": 10}, "summary": {}}}
 ```
 
-门禁配置在创建 run 时快照进 `gate_config`，之后修改 sidecar 不影响本次判决。错误：`VERSION_NOT_FOUND` 404、`INVALID_ARGUMENT` 400（任务集不存在/为空/JSONL 有错行）、`PROJECT_NOT_FOUND` 404。
+门禁配置在创建 run 时快照进 `gate_config`，之后修改 sidecar 不影响本次判决；`budget` 同样在创建时固化为 `budget`。
+
+**并发约束**：同一接入目标同时只允许一个活跃 run（`queued/preparing/running`）。目标已有活跃 run 时返回 409 `RUN_BUSY`（`detail` 带 `target_id` 与 `active_run_id`）；升级自旧库时多余的活跃 run 会在迁移中关闭为 `error`。
+
+错误：`VERSION_NOT_FOUND` 404、`RUN_BUSY` 409、`INVALID_ARGUMENT` 400（任务集不存在/为空/JSONL 有错行/budget 越界）、`PROJECT_NOT_FOUND` 404。
 
 ### GET /api/runs/{id}
 
@@ -456,7 +539,9 @@ PATCH {"new_name": "smoke.jsonl"}
 
 ### GET /api/runs/{id}/events/stream?after=0（SSE）
 
-事件类型：`run_started`、`task_started`、`task_done`、`suggestions_ready`、`run_finished`、`run_cancelled`、`error`。
+事件类型：`run_started`、`task_started`、`task_done`、`budget_exhausted`、`suggestions_ready`、`run_finished`、`run_cancelled`、`error`。
+
+`budget_exhausted`（预算命中）：`payload` 含 `exhausted_by`（`max_tasks|max_duration_s|max_total_tokens|max_cost_usd`）、`limits`、`used` 与 `skipped_tasks`；随后剩余任务以 `skipped` 逐个 `task_done` 收尾。
 
 ```
 id: 3
@@ -510,6 +595,21 @@ data: {"run_id":"run_xxx","summary":{"total":5,"passed":3,"failed":1,"skipped":1
 ```
 
 **契约原则**：字段只增不改；`skipped` 检查不计入分母；`tasks` 是以任务 id 为键的对象；任务级全部 skipped 时 `skipped=true`、`score=0.0`，且不计入 `failed` 与 `avg_score`。
+
+### GET /api/runs/{id}/attribution
+
+确定性 badcase 归因（无模型调用，可复现）：把失败任务归到 `dataset`（任务数据缺断言/输入）、`rubric`（评分配置/维度缺失）、`target_capability`（目标缺能力）、`chain`（工具/链路执行错误，如 trace/artifact/tool 维度）、`model`（纯输出质量，correctness/quality/safety/grounding 维度）、`unknown`。报告本身已含 `attribution` 时直接返回，否则按当前任务集快照重算（旧报告也可用）。
+
+```json
+{"data": {
+  "version": 1,
+  "summary": {"total": 5, "failed": 3, "skipped": 1, "unknown": 0,
+              "by_category": {"dataset": 1, "model": 2, "chain": 0,
+                              "target_capability": 0, "rubric": 0, "unknown": 0}},
+  "tasks": {"T2": {"category": "model", "reason": "...", "chain": ["correctness"]}}}}
+```
+
+错误：`RUN_NOT_FOUND` 404、`REPORT_NOT_READY` 409（run 尚在运行/无报告）。
 
 ### GET /api/runs/{id}/suggestions?refresh=false
 
@@ -655,7 +755,52 @@ data: {"run_id":"run_xxx","summary":{"total":5,"passed":3,"failed":1,"skipped":1
 
 ### GET /api/projects/{id}/experience[?q=&limit=]
 
-返回项目经验库；`q` 非空时按词重叠相似度排序并附 `similarity`。
+返回项目经验库；`q` 非空时按词重叠相似度排序并附 `similarity`。旧版接口，仅按项目内 `active` 经验检索；跨项目/筛选请用下面的 `/api/experience`。
+
+### GET /api/experience?project_id=&q=&status=&kind=&tag=&scope=&limit=
+
+跨项目经验库。参数：`project_id`（省略则全项目）、`q`（关键词，按 relevance×置信度×(时效衰减)×(有效率) 打分排序，附 `similarity` 与 `score`）、`status`（默认 `active` 才参与注入）、`kind`、`tag`、`scope`（`all|project|global`，默认项目过滤时自动包含 `global`）、`limit`（默认 50，上限 500）。
+
+```json
+{"data": [{"id": 3, "project_id": "lowcode-agent", "project_name": "低代码平台",
+           "title": "表单保存后找不到表单", "lesson": "JWT 里含已删除工作空间时……",
+           "category": "prompt", "kind": "lesson", "status": "active",
+           "scope": "project", "tags": ["auth", "jwt"],
+           "confidence": 0.9, "applicability": "表单类 agent 接入……",
+           "usage_count": 5, "success_count": 4,
+           "source_run_id": "run_xxx", "source_candidate_id": null, "source_change_id": null,
+           "created_at": "...", "updated_at": "..."}]}
+```
+
+### POST /api/experience
+
+新建经验项。服务端在后续评测收敛时会自动沉淀经验并填 `source_*`，手动入口用于补齐遗漏。
+
+```json
+{"project_id": "lowcode-agent", "title": "……", "lesson": "……",
+ "category": "prompt", "kind": "lesson", "status": "active",
+ "tags": ["auth"], "confidence": 0.8, "applicability": ""}
+```
+
+字段：`title`/`lesson` 必填；`category`（默认 `prompt`）、`kind`（`lesson` 默认）、`status`（`active` 默认）、`confidence`（0..1，默认 0.6）、`tags`、`applicability`。错误：`PROJECT_NOT_FOUND` 404、`INVALID_ARGUMENT` 400。
+
+### PATCH /api/experience/{id}
+
+局部更新（字段均可选）：`title`/`lesson`/`category`/`kind`/`status`/`tags`/`confidence`/`applicability`/`scope`（`scope ∈ project|global`，提升为全局经验后参与所有项目检索）。`title`/`lesson` 清空则 400。错误：`EXPERIENCE_NOT_FOUND` 404。
+
+### DELETE /api/experience/{id}
+
+停用并删除经验项（`{"id": 3, "deleted": true}`）；已归档/废弃条目不再注入 RAG。错误：`EXPERIENCE_NOT_FOUND` 404。
+
+### POST /api/experience/{id}/merge
+
+把同项目另一条经验并入当前条目（教训/标签/证据合并后删除源条目），处理重复项。
+
+```json
+POST /api/experience/3/merge {"target_id": 5}
+```
+
+返回合并后的条目；跨项目合并返回 400 `INVALID_ARGUMENT`。
 
 ### POST /api/runs/{id}/ablation
 
