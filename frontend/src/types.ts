@@ -65,6 +65,35 @@ export interface SurfaceListing {
   files: SurfaceFile[];
 }
 
+export interface Anchor {
+  key?: string;
+  file: string;
+  rel_path: string;
+  line_start: number;
+  line_end: number;
+  selector: string;
+  slug?: string;
+  title: string;
+  level?: number | null;
+  content_hash: string;
+}
+
+export interface SurfaceScanFile {
+  key: string;
+  path: string;
+  sha256?: string;
+  lines: number;
+  anchors: Anchor[];
+}
+
+export interface SurfaceScanResult {
+  project_id?: string;
+  surfaces: Record<string, string[]>;
+  files: SurfaceScanFile[];
+  anchor_count: number;
+  truncated?: boolean;
+}
+
 export type RunStatus = "queued" | "preparing" | "running" | "finished" | "error" | "cancelled";
 
 export interface Run {
@@ -326,6 +355,8 @@ export interface DiffHunk {
 export interface SuggestionFile {
   path: string;
   anchor?: string;
+  anchors?: Anchor[];
+  anchor_count?: number;
   diff: string;
   before_sha256?: string;
   after_sha256?: string;

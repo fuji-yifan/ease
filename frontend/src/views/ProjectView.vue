@@ -2,6 +2,7 @@
 import { computed, onMounted, reactive, ref, watch } from "vue";
 import { useRouter } from "vue-router";
 
+import AppCollapse from "../components/AppCollapse.vue";
 import AppEmptyState from "../components/AppEmptyState.vue";
 import AppIcon from "../components/AppIcon.vue";
 import AppPageHeader from "../components/AppPageHeader.vue";
@@ -17,13 +18,22 @@ import {
   getSurfaceContent,
   listSurfaces,
   listTasksets,
+  scanProjectSurfaces,
   targetDown,
   targetHealth,
   targetUp,
   updateTarget,
 } from "../api";
 import { useEaseStore } from "../stores/ease";
-import type { Project, SurfaceFile, SurfaceListing, Target, TargetHealth, TasksetEntry } from "../types";
+import type {
+  Anchor,
+  Project,
+  SurfaceFile,
+  SurfaceListing,
+  Target,
+  TargetHealth,
+  TasksetEntry,
+} from "../types";
 
 const props = defineProps<{ id: string }>();
 const store = useEaseStore();
@@ -41,6 +51,8 @@ const tasksetDirectory = ref("");
 const starting = ref(false);
 const previewOpen = ref(false);
 const preview = reactive({ path: "", text: "", loading: false });
+const anchorScan = reactive({ running: false, error: "", truncated: false, count: -1 });
+const anchorsByPath = ref<Record<string, Anchor[]>>({});
 
 type ChipTone = "primary" | "success" | "warning" | "danger" | "info" | "secondary";
 
@@ -256,6 +268,7 @@ const surfaceColumns = [
   { key: "key", label: "分组", width: 130 },
   { key: "path", label: "文件" },
   { key: "lines", label: "行数", width: 90, thAlign: "right" as const, tdAlign: "right" as const },
+  { key: "anchors", label: "锚点", width: 80, thAlign: "right" as const, tdAlign: "right" as const },
   { key: "actions", label: "操作", width: 90, thAlign: "right" as const, tdAlign: "right" as const },
 ];
 
@@ -335,6 +348,35 @@ async function openSurface(file: SurfaceFile) {
     preview.text = errorMessage(error);
   } finally {
     preview.loading = false;
+  }
+}
+
+function anchorCount(path: string): string {
+  if (anchorScan.count < 0) return "—";
+  return String(anchorsByPath.value[path]?.length ?? 0);
+}
+
+function anchorLabel(anchor: Anchor): string {
+  return `L${anchor.line_start}-${anchor.line_end} · ${anchor.title} · ${anchor.selector}`;
+}
+
+async function scanAnchors() {
+  if (!project.value) return;
+  anchorScan.running = true;
+  anchorScan.error = "";
+  try {
+    const result = await scanProjectSurfaces(props.id, {});
+    const map: Record<string, Anchor[]> = {};
+    for (const file of result.files) map[file.path] = file.anchors;
+    anchorsByPath.value = map;
+    anchorScan.count = result.anchor_count;
+    anchorScan.truncated = Boolean(result.truncated);
+    toast.success(`扫描完成：${result.anchor_count} 个锚点`);
+  } catch (error) {
+    anchorScan.error = errorMessage(error);
+    toast.error(anchorScan.error);
+  } finally {
+    anchorScan.running = false;
   }
 }
 
@@ -502,8 +544,29 @@ async function startRun() {
       </div>
 
       <div class="panel">
-        <h2 class="panel-title">可读 Surface（写回仅限此处声明）</h2>
+        <div class="panel-heading">
+          <h2 class="panel-title">可读 Surface（写回仅限此处声明）</h2>
+          <VaButton
+            size="small"
+            preset="secondary"
+            class="ease-btn-outline"
+            :loading="anchorScan.running"
+            :disabled="!surfaces || !surfaces.files.length"
+            @click="scanAnchors"
+          >
+            <AppIcon name="search" :size="16" />
+            扫描锚点
+          </VaButton>
+        </div>
         <VaAlert v-if="surfaceError" :title="surfaceError" color="warning" border="left" class="block-gap" />
+        <VaAlert v-if="anchorScan.error" :title="anchorScan.error" color="warning" border="left" class="block-gap" />
+        <VaAlert
+          v-if="anchorScan.truncated"
+          title="锚点数量超过单文件上限，结果已截断"
+          color="warning"
+          border="left"
+          class="block-gap"
+        />
         <div v-if="surfaces && surfaces.files.length" class="table-wrap">
           <VaDataTable class="ease-table" :items="surfaces.files" :columns="surfaceColumns" hoverable>
             <template #cell(key)="{ rowData }">
@@ -513,6 +576,7 @@ async function startRun() {
               <span class="mono">{{ rowData.path }}</span>
             </template>
             <template #cell(lines)="{ rowData }">{{ rowData.lines }}</template>
+            <template #cell(anchors)="{ rowData }">{{ anchorCount(rowData.path) }}</template>
             <template #cell(actions)="{ rowData }">
               <button
                 type="button"
@@ -611,6 +675,14 @@ safety:
   <VaModal v-model="previewOpen" :title="preview.path" size="large" close-button hide-default-actions>
     <div v-if="preview.loading" class="muted">加载中…</div>
     <pre v-else class="diff-block surface-preview">{{ preview.text }}</pre>
+    <div v-if="anchorsByPath[preview.path]?.length" class="anchor-list">
+      <h3 class="anchor-list__title">锚点（{{ anchorsByPath[preview.path].length }}）</h3>
+      <ul>
+        <li v-for="anchor in anchorsByPath[preview.path]" :key="anchor.selector + anchor.line_start">
+          <span class="mono">{{ anchorLabel(anchor) }}</span>
+        </li>
+      </ul>
+    </div>
     <template #footer>
       <div class="modal-footer">
         <VaButton preset="secondary" class="ease-btn-outline" @click="previewOpen = false">关闭</VaButton>
@@ -754,6 +826,26 @@ safety:
 .surface-preview {
   max-height: 62vh;
   overflow: auto;
+}
+
+.anchor-list {
+  margin-top: 16px;
+  max-height: 220px;
+  overflow: auto;
+}
+
+.anchor-list__title {
+  font-size: 13px;
+  font-weight: 600;
+  margin: 0 0 8px;
+}
+
+.anchor-list ul {
+  margin: 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
 }
 
 @media (max-width: 767px) {

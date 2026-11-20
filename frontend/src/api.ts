@@ -17,6 +17,7 @@ import type {
   RunEvent,
   Suggestion,
   SurfaceListing,
+  SurfaceScanResult,
   Target,
   TargetHealth,
   TargetInput,
@@ -120,6 +121,16 @@ export function listSurfaces(id: string): Promise<SurfaceListing> {
 export function getSurfaceContent(id: string, path: string): Promise<{ path: string; text: string }> {
   const query = new URLSearchParams({ path });
   return getJson<{ path: string; text: string }>(`/api/projects/${encodeURIComponent(id)}/surfaces/content?${query}`);
+}
+
+export function scanProjectSurfaces(
+  id: string,
+  input: { max_anchors?: number } = {},
+): Promise<SurfaceScanResult> {
+  return request<SurfaceScanResult>(`/api/projects/${encodeURIComponent(id)}/scan`, {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
 }
 
 export function previewTaskset(path: string): Promise<TasksetPreview> {

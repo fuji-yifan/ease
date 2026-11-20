@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from "vue";
+import { onMounted, reactive, ref } from "vue";
 import { useRouter } from "vue-router";
 
 import AppCollapse from "../components/AppCollapse.vue";
@@ -15,11 +15,12 @@ import {
   errorMessage,
   exportCandidate,
   getSuggestions,
+  getSurfaceContent,
   patchCandidate,
   runAblation,
   verifyCandidate,
 } from "../api";
-import type { Ablation, Suggestion } from "../types";
+import type { Ablation, Anchor, Suggestion } from "../types";
 
 const props = defineProps<{ id: string }>();
 const router = useRouter();
@@ -35,6 +36,10 @@ const ablationLoading = ref(false);
 const applyOpen = ref(false);
 const applyTarget = ref<Suggestion | null>(null);
 const applyBusy = ref(false);
+
+const anchorOpen = ref(false);
+const anchorPreview = reactive({ path: "", anchor: null as Anchor | null, text: "", loading: false, error: "" });
+const contentCache: Record<string, string[]> = {};
 
 type Tone = "primary" | "success" | "warning" | "danger" | "info" | "secondary";
 
@@ -213,6 +218,33 @@ async function copyDiff(diff: string) {
 function evidenceText(value?: string): string {
   return value ?? "—";
 }
+
+async function openAnchor(item: Suggestion, path: string, anchor: Anchor) {
+  const projectId = item.project_id;
+  if (!projectId) {
+    toast.warning("缺少项目 ID，无法定位章节内容");
+    return;
+  }
+  anchorPreview.path = path;
+  anchorPreview.anchor = anchor;
+  anchorPreview.text = "";
+  anchorPreview.error = "";
+  anchorOpen.value = true;
+  anchorPreview.loading = true;
+  try {
+    let lines = contentCache[path];
+    if (!lines) {
+      const data = await getSurfaceContent(projectId, path);
+      lines = data.text.replace(/\r\n/g, "\n").split("\n");
+      contentCache[path] = lines;
+    }
+    anchorPreview.text = lines.slice(anchor.line_start - 1, anchor.line_end).join("\n");
+  } catch (error) {
+    anchorPreview.error = errorMessage(error);
+  } finally {
+    anchorPreview.loading = false;
+  }
+}
 </script>
 
 <template>
@@ -354,6 +386,21 @@ function evidenceText(value?: string): string {
 
         <div v-if="item.files.length" class="collapse-block">
           <AppCollapse v-for="file in item.files" :key="file.path" :title="`diff · ${file.path}`">
+            <div v-if="file.anchors?.length" class="anchor-locator">
+              <span class="anchor-locator__label">章节定位</span>
+              <div class="chip-row">
+                <button
+                  v-for="anchor in file.anchors.slice(0, 20)"
+                  :key="`${anchor.selector}-${anchor.line_start}`"
+                  type="button"
+                  class="anchor-chip"
+                  @click="openAnchor(item, file.path, anchor)"
+                >
+                  <span class="mono">L{{ anchor.line_start }}-{{ anchor.line_end }}</span>
+                  {{ anchor.title || anchor.selector }}
+                </button>
+              </div>
+            </div>
             <div class="copy-row">
               <VaButton size="small" preset="secondary" class="ease-btn-outline" @click="copyDiff(file.diff)">
                 <AppIcon name="copy" :size="16" />
@@ -447,6 +494,22 @@ function evidenceText(value?: string): string {
   </VaInnerLoading>
 
   <ApplyCandidateModal v-model="applyOpen" :candidate="applyTarget" :busy="applyBusy" @confirm="confirmApply" />
+
+  <VaModal v-model="anchorOpen" :title="anchorPreview.path" size="large" close-button hide-default-actions>
+    <div v-if="anchorPreview.anchor" class="anchor-head">
+      <StatusChip :label="anchorPreview.anchor.selector" tone="info" />
+      <span class="cell-strong">{{ anchorPreview.anchor.title }}</span>
+      <span class="mono muted">L{{ anchorPreview.anchor.line_start }}-{{ anchorPreview.anchor.line_end }}</span>
+    </div>
+    <div v-if="anchorPreview.loading" class="muted">加载中…</div>
+    <VaAlert v-else-if="anchorPreview.error" :title="anchorPreview.error" color="warning" border="left" />
+    <pre v-else class="diff-block anchor-preview">{{ anchorPreview.text }}</pre>
+    <template #footer>
+      <div class="modal-footer">
+        <VaButton preset="secondary" class="ease-btn-outline" @click="anchorOpen = false">关闭</VaButton>
+      </div>
+    </template>
+  </VaModal>
 </template>
 
 <style scoped>
@@ -517,6 +580,55 @@ function evidenceText(value?: string): string {
   display: flex;
   justify-content: flex-end;
   margin-bottom: 8px;
+}
+
+.anchor-locator {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.anchor-locator__label {
+  font-size: 12px;
+  color: var(--ease-muted);
+}
+
+.anchor-chip {
+  border: 1px solid var(--ease-line);
+  background: var(--ease-surface-alt);
+  color: inherit;
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-size: 12px;
+  cursor: pointer;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.anchor-chip:hover {
+  border-color: var(--va-primary);
+  color: var(--va-primary);
+}
+
+.anchor-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.anchor-preview {
+  max-height: 60vh;
+  overflow: auto;
+}
+
+.modal-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
 }
 
 .verification-chips {

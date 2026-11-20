@@ -26,6 +26,7 @@ from evolva.maintenance.optimizer import run_daily_optimization
 from evolva.project.advisor import write_suggestions
 from evolva.project.discover import default_manifest_path, discover_project, render_manifest, resolve_input_path, write_manifest
 from evolva.project.manifest import ProjectSpec
+from evolva.project.scanner import scan_anchor_report
 from evolva.project.taskset_gen import LLMGenerationError, default_taskset_path, generate_tasks, write_taskset
 from evolva.tui import run_fullscreen_tui, run_tui
 from evolva.workflow.engine import WorkflowEngine
@@ -653,6 +654,28 @@ def init_cmd(args: argparse.Namespace) -> int:
     return 0
 
 
+def project_scan_cmd(args: argparse.Namespace) -> int:
+    """Print deterministic section anchors for a project's declared surfaces."""
+    try:
+        spec = ProjectSpec.from_file(resolve_input_path(args.project))
+    except (FileNotFoundError, ValueError) as exc:
+        print(str(exc))
+        return 2
+    report = scan_anchor_report(spec, max_anchors=args.max_anchors or None)
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+    for file in report["files"]:
+        for anchor in file["anchors"]:
+            print(
+                f"{file['path']}:{anchor['line_start']}-{anchor['line_end']} "
+                f"{anchor['selector']} {anchor['title']} {anchor['content_hash']}"
+            )
+    suffix = " (truncated)" if report["truncated"] else ""
+    print(f"anchors: {report['anchor_count']}{suffix}")
+    return 0
+
+
 def run_cmd(args: argparse.Namespace) -> int:
     """Evaluate a local agent project through a declared target connector."""
     project = ProjectSpec.from_file(args.project)
@@ -1130,7 +1153,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-tools", action="store_true", help="Hide the TUI tool log panel at startup")
     parser.add_argument("--fullscreen", action="store_true", help="Use the legacy full-screen curses TUI")
     parser.add_argument("--root", type=Path, help="Project root for sandbox, runtime state, traces, memory, and repo index; defaults to the current directory or EVOLVA_ROOT")
-    sub = parser.add_subparsers(dest="cmd", required=False, metavar="{tui,ask,trace,metrics,migrate,sandbox,eval,run,serve,taskset,evolve,optimize,dream,loop,workflow,mcp,rag}")
+    sub = parser.add_subparsers(dest="cmd", required=False, metavar="{tui,ask,trace,metrics,migrate,sandbox,eval,run,serve,taskset,project,evolve,optimize,dream,loop,workflow,mcp,rag}")
     tui_p = sub.add_parser("tui", help="Open the Evolva TUI workbench explicitly")
     tui_p.add_argument("--yes", action="store_true", help="Approve shell/python tools without prompting")
     tui_p.add_argument("--no-tools", action="store_true", help="Hide the tool log panel at startup")
@@ -1240,6 +1263,14 @@ def build_parser() -> argparse.ArgumentParser:
     init_p.add_argument("--force", action="store_true", help="Overwrite an existing manifest at --out")
     init_p.add_argument("--json", action="store_true", help="Print JSON output")
     init_p.set_defaults(func=init_cmd)
+
+    project_p = sub.add_parser("project", help="EASE: project utilities")
+    project_sub = project_p.add_subparsers(dest="project_cmd", required=True)
+    project_scan_p = project_sub.add_parser("scan", help="Scan declared surfaces and print section anchors")
+    project_scan_p.add_argument("--project", required=True, type=lambda s: Path(s), help="Path to project.yaml")
+    project_scan_p.add_argument("--max-anchors", type=int, default=0, help="Cap total anchors (0 = unlimited)")
+    project_scan_p.add_argument("--json", action="store_true", help="Print JSON output")
+    project_scan_p.set_defaults(func=project_scan_cmd)
 
     run_p = sub.add_parser("run", help="EASE: evaluate a local agent project through a manifest target")
     run_p.add_argument("--project", required=True, type=lambda s: Path(s), help="Path to project.yaml")

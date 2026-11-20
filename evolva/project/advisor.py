@@ -15,7 +15,7 @@ from evolva.project.diff import (
 )
 from evolva.project.evidence import EvidenceBundle, build_evidence_bundle
 from evolva.project.manifest import ProjectSpec
-from evolva.project.scanner import SurfaceFile, is_writeback_supported, scan_surfaces
+from evolva.project.scanner import SurfaceFile, is_writeback_supported, scan_file_anchors, scan_surfaces
 
 _PROMPT_KEYS = ("prompt", "system", "instructions", "persona", "agent")
 _SKILL_KEYS = ("skills", "skill", "tools")
@@ -414,9 +414,12 @@ def _attach_diff(
         if not diff:
             continue
         stats = diff_stats(diff)
+        anchors = scan_file_anchors(file)
         entry: dict[str, Any] = {
             "path": file.rel_path,
             "anchor": file.key,
+            "anchors": [item.to_dict() for item in anchors[:20]],
+            "anchor_count": len(anchors),
             "diff": diff,
             "before_sha256": file.sha256,
             "newline": file.newline,

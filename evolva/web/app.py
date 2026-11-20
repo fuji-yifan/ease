@@ -22,7 +22,7 @@ from evolva.project.discover import (
 from evolva.project.attribution import attribute_report
 from evolva.project.manifest import ProjectSpec
 from evolva.project.safety import PathGuard, UnsafePathError
-from evolva.project.scanner import scan_surfaces
+from evolva.project.scanner import scan_anchor_report, scan_surfaces
 from evolva.project.taskset_gen import (
     LLMGenerationError,
     default_taskset_path,
@@ -66,6 +66,10 @@ class RunIn(BaseModel):
     target: str
     taskset: str = ""
     taskset_version_id: str = ""
+
+
+class ScanIn(BaseModel):
+    max_anchors: int | None = Field(default=None, ge=1)
 
 
 class CandidatePatch(BaseModel):
@@ -382,6 +386,18 @@ def create_app(*, db_path: str | Path | None = None, clinic_home: str | Path | N
         except (OSError, UnicodeDecodeError) as exc:
             raise HTTPException(400, detail={"code": "INVALID_ARGUMENT", "message": f"surface is not readable text: {path}"}) from exc
         return ok({"path": guard.relative(target), "text": text[:256_000]})
+
+    @app.post("/api/projects/{project_id}/scan")
+    def scan_project(project_id: str, body: ScanIn | None = None) -> dict[str, Any]:
+        project = store.get_project(project_id)
+        if project is None:
+            raise HTTPException(404, detail={"code": "PROJECT_NOT_FOUND", "message": f"project not found: {project_id}"})
+        try:
+            spec = ProjectSpec.from_file(project["manifest_path"])
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(400, detail={"code": "INVALID_ARGUMENT", "message": str(exc)}) from exc
+        report = scan_anchor_report(spec, max_anchors=body.max_anchors if body else None)
+        return ok({"project_id": project["id"], **report})
 
     def target_or_404(target_id: str) -> dict[str, Any]:
         target = store.get_target(target_id)
