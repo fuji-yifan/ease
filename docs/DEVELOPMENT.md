@@ -60,7 +60,7 @@
                         │ TargetAdapter
 ┌───────────────────────▼─────────────────────────────────┐
 │  目标连接层  evolva/connectors                            │
-│  evolva_native │ http_openai │ process_http │ mcp_client │
+│  evolva_native │ http_openai │ http_json │ process_http │ mcp_stdio │
 └───────────────────────┬─────────────────────────────────┘
                         │
 ┌───────────────────────▼─────────────────────────────────┐
@@ -282,6 +282,18 @@ web/                        # Vue3 + Vite + Element Plus + Pinia
 - 会话：`session: none | reuse`；`reuse` 会把从响应/`session` 事件捕获的 id 注入下一次请求。
 - 托管：`process_http` 加 `protocol: http_json` + `base_path`，端口被自动改写后客户端 base_url 同步更新。
 - `capabilities().protocol == "http_json"`；SSE 模式额外声明 `STREAM`，其余能力不虚报。
+
+### 6.2c `connectors/mcp_stdio.py`（MCP server 即评测对象）
+
+`mcp` 连接器把被评测实体定为 **stdio MCP server 上的工具**：评测提示词作为该工具的首个 string 参数，答案取工具返回内容里所有 text 的拼接。
+
+- 传输：stdin/stdout 逐行 newline-delimited JSON-RPC 2.0，**没有 Content-Length 帧**（MCP stdio 不加 HTTP 帧）；协议版本固定 `2025-03-26`，规避 2025-06-18 起要求 `contextId` 的握手。
+- 生命周期：`run()` 惰性 `start()`（spawn → `initialize` → `notifications/initialized` → `tools/list` → 首次 `tools/call`），**跨任务复用同一进程**；`close()` 发 `shutdown` 后按进程组 SIGTERM → 5s → SIGKILL 回收。`lifecycle_for("mcp") == "managed"`（免 HTTP 健康探测）。
+- 工具名 `tool`（默认 `chat`）；`arg_name` 为空时从 `tools/list` 的 `inputSchema.properties` 取第一个 string 参数名，兜底 `prompt`。
+- 错误语义：叫不到目标工具 `MCP_TOOL_NOT_FOUND`（附可用列表）；JSON-RPC error 帧 `MCP_ERROR`；等响应时子进程退出 `MCP_PROCESS_DIED`；超时 `MCP_TIMEOUT`；`isError:true` 结果保留答案但记入 `tool_logs`。
+- 命令同样过 `_validate_command` 白名单；环境变量只透传声明的 `env_allowlist`，绝不透传整个 `os.environ`。
+- **读线程陷阱**：子进程 stdout 是管道，`BufferedReader.read(65536)` 会阻塞到凑满 65536 字节或 EOF——存活的 server 逐行应答会让读线程饿死，所有请求都超时。必须用 `read1(65536)`（只读当前可用字节）。
+- `capabilities()`：仅 `RUN`；`protocol == "mcp"`，其余能力不虚报。
 
 ### 6.3 `connectors/evolva_native.py`
 

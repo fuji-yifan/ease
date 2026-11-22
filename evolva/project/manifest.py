@@ -177,6 +177,19 @@ class ProjectSpec:
                 timeout_s=int(spec.config.get("timeout_s", 120)),
                 scenario_aliases=self.scenario_aliases,
             )
+        if kind in {"mcp", "mcp_stdio", "mcp-stdio"}:
+            from evolva.connectors.mcp_stdio import MCPStdioTarget
+
+            return MCPStdioTarget(
+                command=[str(item) for item in spec.config.get("command", [])],
+                # cwd is popped off `options` above, so read it from the raw spec config.
+                cwd=str(spec.config.get("cwd") or "."),
+                env=dict(spec.config.get("env", {}) or {}),
+                tool=str(spec.config.get("tool", "chat")),
+                arg_name=str(spec.config.get("arg_name", "")),
+                timeout_s=int(spec.config.get("timeout_s", 120)),
+                startup_timeout_s=int(spec.config.get("startup_timeout_s", 60)),
+            )
         raise ValueError(f"unknown target type: {spec.type}")
 
 

@@ -40,7 +40,7 @@ EASE 是一个面向本地 Agent 项目的评测与自进化建议系统。它�
 | 生命周期 | 由用户管理 | 端口轮询就绪 → 评测 → 进程组回收 |
 | 对上层 | 完全一致（同一个 `TargetAdapter`） | 完全一致 |
 
-目标协议也不只 OpenAI 兼容一种：`http_json` 可在 manifest 里声明请求模板与响应取值路径，支持普通 JSON 与 SSE 流式，自定义接口（如 `POST /api/v1/agent/chat`）无需改代码即可接入。
+目标协议也不只 OpenAI 兼容一种：`http_json` 可在 manifest 里声明请求模板与响应取值路径，支持普通 JSON 与 SSE 流式，自定义接口（如 `POST /api/v1/agent/chat`）无需改代码即可接入；`mcp` 直接把一个 stdio MCP server 当评测对象——评测提示词作为目标工具的首个 string 参数传入，答案取工具返回的文本内容，跨任务复用同一进程。
 
 ## 技术栈
 
@@ -55,7 +55,7 @@ EASE 是一个面向本地 Agent 项目的评测与自进化建议系统。它�
 
 ```
 evolva/                 # 上游引擎（最小侵入改造）
-  connectors/           # 目标连接层：native / http_openai / http_json / process_http
+  connectors/           # 目标连接层：native / http_openai / http_json / process_http / mcp
   project/              # 白盒层：discover / manifest / scanner / diff / safety
   web/                  # Web 服务：store / worker / FastAPI / SSE
 frontend/               # Vue3 前端（项目 / 任务集 / 评测 / 建议）

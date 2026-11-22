@@ -26,8 +26,11 @@ _TYPE_ALIASES = {
     "evolva_native": "evolva_native",
     "native": "evolva_native",
     "builtin": "evolva_native",
+    "mcp": "mcp",
+    "mcp_stdio": "mcp",
+    "mcp-stdio": "mcp",
 }
-SUPPORTED_TYPES = ("http_openai", "http_json", "process_http", "evolva_native")
+SUPPORTED_TYPES = ("http_openai", "http_json", "process_http", "evolva_native", "mcp")
 _TARGET_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
@@ -48,7 +51,8 @@ def normalize_target_type(raw: str) -> str:
 
 
 def lifecycle_for(type_: str) -> str:
-    return "managed" if normalize_target_type(type_) == "process_http" else "external"
+    # Both spawn a local process for the duration of the run, so EASE owns them.
+    return "managed" if normalize_target_type(type_) in {"process_http", "mcp"} else "external"
 
 
 def validate_target(*, name: str, type_: str, config: dict[str, Any]) -> tuple[str, str, dict[str, Any]]:
@@ -100,6 +104,18 @@ def validate_target(*, name: str, type_: str, config: dict[str, Any]) -> tuple[s
         clean["port"] = port
         if "cwd" in clean and not isinstance(clean["cwd"], str):
             raise TargetValidationError("INVALID_TARGET_CONFIG", "cwd must be a string")
+
+    if kind == "mcp":
+        command = clean.get("command")
+        if not isinstance(command, list) or not command or not all(isinstance(item, str) and item for item in command):
+            raise TargetValidationError("INVALID_TARGET_CONFIG", "mcp target requires a non-empty command list")
+        if "cwd" in clean and not isinstance(clean["cwd"], str):
+            raise TargetValidationError("INVALID_TARGET_CONFIG", "cwd must be a string")
+        if "env" in clean and not isinstance(clean["env"], dict):
+            raise TargetValidationError("INVALID_TARGET_CONFIG", "env must be an object")
+        for key in ("tool", "arg_name"):
+            if key in clean and not isinstance(clean[key], str):
+                raise TargetValidationError("INVALID_TARGET_CONFIG", f"{key} must be a string")
 
     for key in ("timeout_s", "startup_timeout_s", "max_retries"):
         if key in clean:

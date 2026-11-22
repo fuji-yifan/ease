@@ -209,6 +209,28 @@
 }
 ```
 
+MCP-as-SUT：直接以 **MCP server 为评测对象**（角色即当前评测主体）。`type: mcp` 属于 managed（免健康探测），`run()` 惰性 spawn 进程并握手，跨任务复用同一进程：
+
+```json
+{
+  "name": "skill-server",
+  "type": "mcp",
+  "config": {
+    "command": ["node", "packages/server/dist/index.js"],
+    "cwd": ".",
+    "tool": "chat",
+    "arg_name": "",
+    "timeout_s": 120,
+    "env_allowlist": ["OPENAI_API_KEY"]
+  }
+}
+```
+
+- `tool` 默认 `chat`，`arg_name` 为空时自动取该工具 `inputSchema` 里第一个 string 参数名（兜底 `prompt`）；明确填 `arg_name` 则按字面发送。
+- 评测提示词作为该参数值传入，工具返回的内容数组里所有 text 拼接成答案；`tools/call` 返回 `isError:true` 时保留答案但记入 `tool_logs`。
+- 目标工具不存在时报 `MCP_TOOL_NOT_FOUND`（附可用工具列表）；子进程死在等响应时 `MCP_PROCESS_DIED`；超时 `MCP_TIMEOUT`；JSON-RPC error 帧 `MCP_ERROR`。
+- 关闭/评测结束发 `shutdown` 后按进程组 SIGTERM/SIGKILL 回收。
+
 响应：
 
 ```json
@@ -216,7 +238,7 @@
           "caps": ["run"], "status": "stopped"}}
 ```
 
-`type` 支持 `evolva_native`（内置）、`process_http`（托管）、`http_openai`、`http_json`（外部）。`lifecycle ∈ managed|external`：managed 由 EASE 托管启停，external 是你自己起的服务。错误：`PROJECT_NOT_FOUND` 404、`INVALID_ARGUMENT` 400（配置/类型非法）、`TARGET_NAME_TAKEN` 409。
+`type` 支持 `evolva_native`（内置）、`process_http`（托管）、`http_openai`、`http_json`、`mcp`（托管，stdio JSON-RPC，目标即 MCP server）。`lifecycle ∈ managed|external`：managed 由 EASE 托管启停，external 是你自己起的服务。错误：`PROJECT_NOT_FOUND` 404、`INVALID_ARGUMENT` 400（配置/类型非法）、`TARGET_NAME_TAKEN` 409。
 
 ### PATCH /api/targets/{id}
 
