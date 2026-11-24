@@ -5,6 +5,7 @@ import { useBreakpoint } from "vuestic-ui";
 
 import AppNavbar from "./components/AppNavbar.vue";
 import AppSidebar from "./components/AppSidebar.vue";
+import { getHealth } from "./api";
 import { useTheme } from "./composables/useTheme";
 import { readPref, writePref } from "./utils/storage";
 
@@ -45,7 +46,25 @@ watch(mdDown, (isDown) => {
   if (!isDown) mobileOpen.value = false;
 });
 
-onMounted(initTheme);
+const backendDown = ref(false);
+const checkingBackend = ref(false);
+
+async function checkBackend() {
+  checkingBackend.value = true;
+  try {
+    await getHealth();
+    backendDown.value = false;
+  } catch {
+    backendDown.value = true;
+  } finally {
+    checkingBackend.value = false;
+  }
+}
+
+onMounted(() => {
+  initTheme();
+  void checkBackend();
+});
 </script>
 
 <template>
@@ -53,6 +72,10 @@ onMounted(initTheme);
     <header class="ease-navbar-wrap">
       <AppNavbar @toggle="toggleSidebar" />
     </header>
+    <div v-if="backendDown" class="ease-backend-alert" role="alert">
+      <span class="ease-backend-alert__text">后端服务不可达：请确认已启动 `evolva serve`（默认 127.0.0.1:8787）。</span>
+      <VaButton preset="secondary" size="small" :loading="checkingBackend" @click="checkBackend">重试</VaButton>
+    </div>
     <div class="ease-body">
       <AppSidebar :collapsed="collapsed" :mobile-open="mobileOpen" @navigate="mobileOpen = false" />
       <div class="ease-content">

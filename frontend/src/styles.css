@@ -591,6 +591,26 @@ select {
   flex-direction: column;
 }
 
+.ease-backend-alert {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  max-width: 1440px;
+  width: 100%;
+  margin: 0 auto;
+  padding: 10px 16px;
+  border: 1px solid var(--ease-danger-line);
+  border-radius: 10px;
+  background: var(--ease-danger-soft);
+  color: var(--ease-danger-ink);
+  font-size: 13px;
+}
+
+.ease-backend-alert__text {
+  min-width: 0;
+}
+
 .ease-main {
   flex: 1;
   width: 100%;

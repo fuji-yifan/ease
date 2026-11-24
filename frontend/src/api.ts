@@ -102,6 +102,10 @@ function getJson<T>(path: string): Promise<T> {
   return request<T>(path, {}, READ_TIMEOUT_MS);
 }
 
+export function getHealth(): Promise<{ status: string }> {
+  return getJson<{ status: string }>("/api/health");
+}
+
 export function listProjects(): Promise<Project[]> {
   return getJson<Project[]>("/api/projects");
 }
