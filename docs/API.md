@@ -672,10 +672,6 @@ data: {"run_id":"run_xxx","summary":{"total":5,"passed":3,"failed":1,"skipped":1
 
 `proposed → accepted | dismissed`；影子验证通过/失败改写为 `verified | rejected`；导出后为 `exported`；写回时进入 `applying → applied`。
 
-### GET /api/projects/{id}/candidates[?status=]
-
-按项目列出候选（按创建时间倒序），可选状态过滤。
-
 ### GET /api/candidates/{id}
 
 返回单个候选，含 `status`、`verification`。

@@ -1016,12 +1016,6 @@ def create_app(*, db_path: str | Path | None = None, clinic_home: str | Path | N
         except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
             raise HTTPException(400, detail={"code": "INVALID_ARGUMENT", "message": str(exc)}) from exc
 
-    @app.get("/api/projects/{project_id}/candidates")
-    def list_candidates(project_id: str, status: str | None = None) -> dict[str, Any]:
-        if store.get_project(project_id) is None:
-            raise HTTPException(404, detail={"code": "PROJECT_NOT_FOUND", "message": f"project not found: {project_id}"})
-        return ok(store.list_candidates(project_id=project_id, status=status))
-
     @app.get("/api/candidates/{candidate_id}")
     def get_candidate(candidate_id: str) -> dict[str, Any]:
         candidate = store.get_candidate(candidate_id)

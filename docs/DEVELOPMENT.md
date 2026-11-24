@@ -417,7 +417,6 @@ GET    /api/runs/{id}/events/stream      SSE
 GET    /api/runs/{id}/report
 GET    /api/runs/{id}/suggestions?refresh=
 POST   /api/runs/{id}/ablation           RAG 有/无经验库消融
-GET    /api/projects/{id}/candidates?status=
 GET    /api/projects/{id}/experience?q=&limit=
 GET    /api/candidates/{id}
 PATCH  /api/candidates/{id}              {status}
