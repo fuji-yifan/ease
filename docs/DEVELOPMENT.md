@@ -695,7 +695,7 @@ after=$(find "$PROJECT_ROOT" -type f -not -path "*/.git/*" -printf "%p %T@\n" | 
 [ "$before" = "$after" ] && echo "OK: 源码未被修改"
 ```
 
-M4 已补：候选生命周期（`PATCH /api/candidates/{id}`）、影子重跑（`POST /api/candidates/{id}/verify`）、outbox 导出（`POST /api/candidates/{id}/export`）、RAG 消融（`POST /api/runs/{id}/ablation`）与 `evolva mcp-server`。2026-11-20 再补：行级 `project scan`（CLI `evolva project scan --project <manifest> [--max-anchors N] [--json]` + `POST /api/projects/{id}/scan`，把 surface 切成确定性章节锚点，建议可直接定位到文件行区间）、在线 target 管理（`POST /api/projects/{id}/targets`、`PATCH/DELETE /api/targets/{id}`、`up/down/health`，同目标单活跃 run）、运行预算（run `budget_json`：max_tasks/max_duration_s/max_total_tokens/max_cost_usd，耗尽后剩余任务 skipped 并正常收尾）、HTTP 重试（429/5xx、尊重 `Retry-After`，SSE 流不重放已消费事件）。任务集持久化（`POST /api/tasksets`/`GET /api/tasksets/{id}`）仍属 P1。
+M4 已补：候选生命周期（`PATCH /api/candidates/{id}`）、影子重跑（`POST /api/candidates/{id}/verify`）、outbox 导出（`POST /api/candidates/{id}/export`）、RAG 消融（`POST /api/runs/{id}/ablation`）与 `evolva mcp-server`。2026-11-20 再补：行级 `project scan`（CLI `evolva project scan --project <manifest> [--max-anchors N] [--json]` + `POST /api/projects/{id}/scan`，把 surface 切成确定性章节锚点，建议可直接定位到文件行区间）、在线 target 管理（`POST /api/projects/{id}/targets`、`PATCH/DELETE /api/targets/{id}`、`up/down/health`，同目标单活跃 run）、运行预算（run `budget_json`：max_tasks/max_duration_s/max_total_tokens/max_cost_usd，耗尽后剩余任务 skipped 并正常收尾）、HTTP 重试（429/5xx、尊重 `Retry-After`，SSE 流不重放已消费事件）。任务集持久化（`POST /api/tasksets`/`GET /api/tasksets/{id}`）仍属 P1。2026-11-24 再补：经验修订历史（`experience_version` 追加只读快照表，创建/编辑/合并/恢复各记录一版并去重空编辑；`GET /api/experience/{id}/versions`、`.../versions/compare?from=&to=`、`.../versions/{version_id}`、`POST .../restore`；前端经验库详情带修订历史与「查看/对比当前/恢复」）。
 
 ### B.2 验收清单
 

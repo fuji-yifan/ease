@@ -824,6 +824,43 @@ POST /api/experience/3/merge {"target_id": 5}
 
 返回合并后的条目；跨项目合并返回 400 `INVALID_ARGUMENT`。
 
+### GET /api/experience/{id}/versions
+
+经验修订历史（追加只读）。创建/编辑/合并/恢复都会追加一条不可变的快照（`experience_version` 表），仅包括用户可编辑字段（标题/教训/类别/类型/状态/标签/置信度/适用条件/作用域）；`usage_count/success_count` 与证据不计入，保证 diff 可读。内容与最新快照完全一致的空编辑被去重，不产生新版本。
+
+```json
+{"data": {"version_count": 3, "versions": [
+  {"id": "xv_ab12cd34ef56", "experience_id": 3, "version": 3,
+   "content_hash": "sha256hex", "source": "restore", "source_label": "恢复",
+   "created_at": "...", "is_current": true},
+  {"id": "xv_...", "experience_id": 3, "version": 2, "source": "update",
+   "source_label": "编辑", "created_at": "...", "is_current": false}
+]}}
+```
+
+`source ∈ create|update|merge|restore`（对应 创建/编辑/合并/恢复）；`is_current` 为该版本快照哈希是否等于当前条目哈希。错误：`EXPERIENCE_NOT_FOUND` 404。
+
+### GET /api/experience/{id}/versions/compare?from=&to=
+### GET /api/experience/{id}/versions/{version_id}
+
+`compare` 的 `from`/`to` 取版本 id 或 `current`（当前条目），按配置的编辑字段做 per-field 新旧值与行级 unified diff：
+
+```json
+{"data": {
+  "from": {"version_id": "current", "version": null, "label": "当前", "content": {...}},
+  "to":   {"version_id": "xv_...", "version": 1, "label": "v1", "content": {...}},
+  "summary": {"changed_fields": ["title"]},
+  "fields": [{"field": "title", "label": "标题", "from": "标题B", "to": "标题A"}],
+  "unified": "…行级 +/− 文本…"
+}}
+```
+
+`{version_id}` 返回单条快照全文（含 `content`）。`{version_id}` 必须属于该 experience，否则 404 `VERSION_NOT_FOUND`。
+
+### POST /api/experience/{id}/restore
+
+恢复到历史版本：把指定快照的字段写回当前条目，并追加一条 `source=restore` 版本（不会改写旧版本）。`{"version_id": "xv_..."}`。返回写入后的条目；跨条目或不存在返回 404 `VERSION_NOT_FOUND`。
+
 ### POST /api/runs/{id}/ablation
 
 RAG 消融：对同一 run 的每个候选，分别用「仅候选 guidance」和「guidance + 检索到的经验教训」影子重跑，
@@ -977,6 +1014,32 @@ CREATE TABLE event (
   run_id TEXT NOT NULL, seq INTEGER NOT NULL,
   type TEXT NOT NULL, payload_json TEXT NOT NULL, created_at TEXT NOT NULL,
   UNIQUE (run_id, seq)
+);
+
+CREATE TABLE experience (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id TEXT NOT NULL, fingerprint TEXT NOT NULL,
+  category TEXT NOT NULL, title TEXT NOT NULL, lesson TEXT NOT NULL,
+  evidence_json TEXT NOT NULL DEFAULT '[]',
+  scope TEXT NOT NULL DEFAULT 'project', kind TEXT NOT NULL DEFAULT 'lesson',
+  status TEXT NOT NULL DEFAULT 'active', tags_json TEXT NOT NULL DEFAULT '[]',
+  confidence REAL NOT NULL DEFAULT 0.6,
+  source_run_id TEXT, source_candidate_id TEXT, source_change_id TEXT,
+  applicability TEXT NOT NULL DEFAULT '',
+  usage_count INTEGER NOT NULL DEFAULT 0, success_count INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT,
+  UNIQUE (project_id, fingerprint)
+);
+
+CREATE TABLE experience_version (
+  id TEXT PRIMARY KEY,
+  experience_id INTEGER NOT NULL,
+  version INTEGER NOT NULL,
+  content_json TEXT NOT NULL,
+  content_hash TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT 'update',
+  created_at TEXT NOT NULL,
+  UNIQUE (experience_id, version)
 );
 ```
 
