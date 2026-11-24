@@ -9,6 +9,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from evolva.web.experience_versions import content_hash as experience_content_hash
+from evolva.web.experience_versions import experience_snapshot
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS project (
   id TEXT PRIMARY KEY,
@@ -134,6 +137,23 @@ CREATE TABLE IF NOT EXISTS experience (
   updated_at TEXT,
   UNIQUE (project_id, fingerprint)
 );
+
+-- Immutable snapshots of the user-editable fields; one row per recorded edit.
+-- History is append-only: create/update/merge/restore all add a row and never
+-- rewrite older rows (revert semantics, not reset).
+CREATE TABLE IF NOT EXISTS experience_version (
+  id TEXT PRIMARY KEY,
+  experience_id INTEGER NOT NULL,
+  version INTEGER NOT NULL,
+  content_json TEXT NOT NULL,
+  content_hash TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT 'update',
+  created_at TEXT NOT NULL,
+  UNIQUE (experience_id, version)
+);
+
+CREATE INDEX IF NOT EXISTS experience_version_exp_idx
+  ON experience_version (experience_id, version DESC);
 """
 
 
@@ -1002,14 +1022,17 @@ class Store:
                 ),
             )
             row = conn.execute("SELECT * FROM experience WHERE id = ?", (cursor.lastrowid,)).fetchone()
-        return self._experience_row(row)
+        item = self._experience_row(row)
+        if item is not None:
+            self.record_experience_version(int(item["id"]), snapshot=experience_snapshot(item), source="create")
+        return item
 
     def get_experience(self, experience_id: int) -> dict[str, Any] | None:
         with self._connect() as conn:
             row = conn.execute("SELECT * FROM experience WHERE id = ?", (int(experience_id),)).fetchone()
         return self._experience_row(row) if row is not None else None
 
-    def update_experience(self, experience_id: int, **fields: Any) -> dict[str, Any] | None:
+    def update_experience(self, experience_id: int, *, source: str = "update", **fields: Any) -> dict[str, Any] | None:
         updates = {key: value for key, value in fields.items() if key in _EXPERIENCE_EDITABLE and value is not None}
         if not updates:
             return self.get_experience(experience_id)
@@ -1026,7 +1049,92 @@ class Store:
                 (*updates.values(), int(experience_id)),
             )
             row = conn.execute("SELECT * FROM experience WHERE id = ?", (int(experience_id),)).fetchone()
-        return self._experience_row(row) if row is not None else None
+        item = self._experience_row(row)
+        if item is not None:
+            # Bulk edits (e.g. merge) pass their own provenance; identical content
+            # is deduplicated inside record_experience_version.
+            self.record_experience_version(experience_id, snapshot=experience_snapshot(item), source=source)
+        return item
+
+    # -- experience version history ---------------------------------------
+
+    def _experience_version_row(self, row: sqlite3.Row, *, include_content: bool) -> dict[str, Any]:
+        data = dict(row)
+        if not include_content:
+            data.pop("content_json", None)
+        else:
+            data["content"] = json.loads(data.pop("content_json", "{}") or "{}")
+        data["version"] = int(data.get("version") or 0)
+        return data
+
+    def record_experience_version(
+        self,
+        experience_id: int,
+        *,
+        snapshot: dict[str, Any],
+        source: str = "update",
+        created_at: str | None = None,
+    ) -> tuple[dict[str, Any], bool]:
+        """Append an immutable snapshot, returning (row, created).
+
+        Identical content to the latest snapshot deduplicates and returns the
+        latest row with ``created=False`` so no-op edits never bump the history.
+        """
+        hash_value = experience_content_hash(snapshot)
+        conn = self._connect()
+        try:
+            conn.isolation_level = None
+            conn.execute("BEGIN IMMEDIATE")
+            latest = conn.execute(
+                "SELECT * FROM experience_version WHERE experience_id = ? ORDER BY version DESC LIMIT 1",
+                (int(experience_id),),
+            ).fetchone()
+            if latest is not None and latest["content_hash"] == hash_value:
+                conn.execute("COMMIT")
+                return self._experience_version_row(latest, include_content=True), False
+            row = conn.execute(
+                "SELECT COALESCE(MAX(version), 0) + 1 AS next FROM experience_version WHERE experience_id = ?",
+                (int(experience_id),),
+            ).fetchone()
+            version_id = f"xv_{uuid.uuid4().hex[:12]}"
+            conn.execute(
+                "INSERT INTO experience_version "
+                "(id, experience_id, version, content_json, content_hash, source, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    version_id,
+                    int(experience_id),
+                    int(row["next"]),
+                    json.dumps(snapshot, ensure_ascii=False),
+                    hash_value,
+                    source,
+                    created_at or _now(),
+                ),
+            )
+            inserted = conn.execute("SELECT * FROM experience_version WHERE id = ?", (version_id,)).fetchone()
+            conn.execute("COMMIT")
+            return self._experience_version_row(inserted, include_content=True), True
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def list_experience_versions(self, experience_id: int, *, include_content: bool = False) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM experience_version WHERE experience_id = ? ORDER BY version DESC",
+                (int(experience_id),),
+            ).fetchall()
+        return [self._experience_version_row(row, include_content=include_content) for row in rows]
+
+    def get_experience_version(self, version_id: str, *, include_content: bool = True) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM experience_version WHERE id = ?", (version_id,)).fetchone()
+        return self._experience_version_row(row, include_content=include_content) if row is not None else None
 
     def delete_experience(self, experience_id: int) -> bool:
         with self._connect() as conn:
@@ -1053,6 +1161,7 @@ class Store:
         ]
         updated = self.update_experience(
             target_id,
+            source="merge",
             lesson=lesson,
             tags=tags,
             confidence=max(_confidence(target.get("confidence")), _confidence(source.get("confidence"))),

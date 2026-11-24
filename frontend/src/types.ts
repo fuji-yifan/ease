@@ -456,6 +456,42 @@ export interface ExperiencePatch {
   scope?: string;
 }
 
+export type ExperienceVersionSource = "create" | "update" | "merge" | "restore";
+
+export interface ExperienceVersionInfo {
+  id: string;
+  experience_id: number;
+  version: number;
+  content_hash: string;
+  source: ExperienceVersionSource;
+  source_label: string;
+  created_at: string;
+  is_current: boolean;
+}
+
+export interface ExperienceVersionDetail extends ExperienceVersionInfo {
+  content: Record<string, unknown>;
+}
+
+export interface ExperienceCompareSide {
+  version_id: string;
+  version: number | null;
+  content_hash: string;
+  content: Record<string, unknown>;
+  created_at: string | null;
+  label: string;
+  source: string;
+  is_current: boolean;
+}
+
+export interface ExperienceVersionCompare {
+  from: ExperienceCompareSide;
+  to: ExperienceCompareSide;
+  summary: { changed_fields: string[] };
+  fields: { field: string; label: string; from: unknown; to: unknown }[];
+  unified: string;
+}
+
 export type CandidateStatus =
   | "proposed"
   | "accepted"

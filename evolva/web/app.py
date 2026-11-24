@@ -51,6 +51,10 @@ from evolva.web.targets import (
     preflight_target,
     validate_target,
 )
+from evolva.web.experience_versions import content_hash as experience_content_hash
+from evolva.web.experience_versions import experience_snapshot
+from evolva.web.experience_versions import render_diff as render_experience_diff
+from evolva.web.experience_versions import source_label as experience_source_label
 from evolva.web.versions import diff_tasks, read_taskset, record_version
 from evolva.web.worker import RunWorker, load_tasks
 
@@ -159,6 +163,10 @@ class ExperiencePatch(BaseModel):
 
 class ExperienceMergeIn(BaseModel):
     target_id: int
+
+
+class ExperienceRestoreIn(BaseModel):
+    version_id: str
 
 
 _TASKSET_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.jsonl$")
@@ -1209,6 +1217,82 @@ def create_app(*, db_path: str | Path | None = None, clinic_home: str | Path | N
         except ValueError as exc:
             raise HTTPException(400, detail={"code": "INVALID_ARGUMENT", "message": str(exc)}) from exc
         return ok(experience_payload(merged))
+
+    def _experience_version_or_404(experience_id: int, version_id: str) -> dict[str, Any]:
+        row = store.get_experience_version(version_id)
+        if row is None or int(row["experience_id"]) != int(experience_id):
+            raise HTTPException(
+                404,
+                detail={"code": "VERSION_NOT_FOUND", "message": f"experience version not found: {version_id}"},
+            )
+        return row
+
+    def _experience_compare_side(experience_id: int, ref: str) -> dict[str, Any]:
+        if ref == "current":
+            item = experience_or_404(experience_id)
+            snapshot = experience_snapshot(item)
+            return {
+                "version_id": "current",
+                "version": None,
+                "content": snapshot,
+                "content_hash": experience_content_hash(snapshot),
+                "created_at": item.get("updated_at") or item.get("created_at"),
+                "label": "当前",
+                "source": "current",
+                "is_current": True,
+            }
+        row = _experience_version_or_404(experience_id, ref)
+        return {
+            "version_id": row["id"],
+            "version": row["version"],
+            "content": row["content"],
+            "content_hash": row["content_hash"],
+            "created_at": row["created_at"],
+            "label": f"v{row['version']}",
+            "source": row["source"],
+            "is_current": False,
+        }
+
+    @app.get("/api/experience/{experience_id}/versions")
+    def list_experience_versions(experience_id: int) -> dict[str, Any]:
+        experience_or_404(experience_id)
+        item = experience_or_404(experience_id)
+        current_hash = experience_content_hash(experience_snapshot(item))
+        versions = []
+        for row in store.list_experience_versions(experience_id):
+            entry = {
+                **row,
+                "source_label": experience_source_label(row["source"]),
+                "is_current": row["content_hash"] == current_hash,
+            }
+            versions.append(entry)
+        return ok({"version_count": len(versions), "versions": versions})
+
+    @app.get("/api/experience/{experience_id}/versions/compare")
+    def compare_experience_versions(
+        experience_id: int,
+        from_version: str = Query(alias="from"),
+        to_version: str = Query(alias="to"),
+    ) -> dict[str, Any]:
+        experience_or_404(experience_id)
+        left = _experience_compare_side(experience_id, from_version)
+        right = _experience_compare_side(experience_id, to_version)
+        diff = render_experience_diff(left["content"], right["content"])
+        return ok({"from": left, "to": right, **diff})
+
+    @app.get("/api/experience/{experience_id}/versions/{version_id}")
+    def get_experience_version(experience_id: int, version_id: str) -> dict[str, Any]:
+        experience_or_404(experience_id)
+        row = _experience_version_or_404(experience_id, version_id)
+        return ok({**row, "source_label": experience_source_label(row["source"])})
+
+    @app.post("/api/experience/{experience_id}/restore")
+    def restore_experience(experience_id: int, body: ExperienceRestoreIn) -> dict[str, Any]:
+        experience_or_404(experience_id)
+        version = _experience_version_or_404(experience_id, body.version_id)
+        fields = {key: value for key, value in version["content"].items() if value is not None}
+        updated = store.update_experience(experience_id, source="restore", **fields)
+        return ok(experience_payload(updated or experience_or_404(experience_id)))
 
     @app.get("/api/runs/{run_id}/events")
     def list_events(run_id: str, after: int = 0) -> dict[str, Any]:

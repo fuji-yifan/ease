@@ -33,6 +33,9 @@ import type {
   TasksetVersionDetail,
   TasksetVersionListing,
   Verification,
+  ExperienceVersionCompare,
+  ExperienceVersionDetail,
+  ExperienceVersionInfo,
 } from "./types";
 
 const BASE = import.meta.env.VITE_API_BASE ?? "";
@@ -398,6 +401,33 @@ export function mergeExperience(id: number, targetId: number): Promise<Experienc
   return request<ExperienceItem>(`/api/experience/${id}/merge`, {
     method: "POST",
     body: JSON.stringify({ target_id: targetId }),
+  });
+}
+
+export function listExperienceVersions(id: number): Promise<{ version_count: number; versions: ExperienceVersionInfo[] }> {
+  return getJson<{ version_count: number; versions: ExperienceVersionInfo[] }>(
+    `/api/experience/${id}/versions`,
+  );
+}
+
+export function getExperienceVersion(id: number, versionId: string): Promise<ExperienceVersionDetail> {
+  return getJson<ExperienceVersionDetail>(`/api/experience/${id}/versions/${encodeURIComponent(versionId)}`);
+}
+
+export function compareExperienceVersions(
+  id: number,
+  from: string,
+  to: string,
+): Promise<ExperienceVersionCompare> {
+  return getJson<ExperienceVersionCompare>(
+    `/api/experience/${id}/versions/compare?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`,
+  );
+}
+
+export function restoreExperience(id: number, versionId: string): Promise<ExperienceItem> {
+  return request<ExperienceItem>(`/api/experience/${id}/restore`, {
+    method: "POST",
+    body: JSON.stringify({ version_id: versionId }),
   });
 }
 

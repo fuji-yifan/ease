@@ -5,19 +5,24 @@ import { useRoute, useRouter } from "vue-router";
 import AppEmptyState from "../components/AppEmptyState.vue";
 import AppIcon from "../components/AppIcon.vue";
 import AppPageHeader from "../components/AppPageHeader.vue";
+import DiffBlock from "../components/DiffBlock.vue";
 import LoadErrorState from "../components/LoadErrorState.vue";
 import StatusChip from "../components/StatusChip.vue";
 import { useAppToast } from "../composables/useAppToast";
 import {
+  compareExperienceVersions,
   createExperience,
   deleteExperience,
   errorMessage,
+  getExperienceVersion,
   listExperience,
+  listExperienceVersions,
   mergeExperience,
+  restoreExperience,
   updateExperience,
 } from "../api";
 import { useEaseStore } from "../stores/ease";
-import type { ExperienceItem } from "../types";
+import type { ExperienceItem, ExperienceVersionCompare, ExperienceVersionInfo } from "../types";
 import { formatDateShort, formatDateTime } from "../utils/datetime";
 
 const route = useRoute();
@@ -105,6 +110,21 @@ const deleteVisible = ref(false);
 const deleting = ref(false);
 const deleteTarget = ref<ExperienceItem | null>(null);
 
+const versions = ref<ExperienceVersionInfo[]>([]);
+const versionsLoading = ref(false);
+const versionsError = ref("");
+const versionsExpanded = ref(true);
+const snapshotVisible = ref(false);
+const snapshotVersion = ref<Record<string, unknown> | null>(null);
+const snapshotLabel = ref("");
+const snapshotLoading = ref(false);
+const compareVisible = ref(false);
+const compareFrom = ref("");
+const compareTo = ref("");
+const compareResult = ref<ExperienceVersionCompare | null>(null);
+const compareLoading = ref(false);
+const restoring = ref(false);
+
 const mergeOptions = computed(() =>
   items.value
     .filter((item) => item.id !== selectedId.value && item.project_id === selected.value?.project_id)
@@ -129,7 +149,11 @@ watch(projectFilter, (value) => {
 
 watch([statusFilter, kindFilter, scopeFilter], load);
 
-watch(selectedId, () => resetForm(selected.value));
+watch(selectedId, () => {
+  resetForm(selected.value);
+  versions.value = [];
+  loadVersions();
+});
 
 onMounted(async () => {
   await loadProjects();
@@ -223,11 +247,93 @@ async function saveSelected() {
     });
     replaceItem(updated);
     resetForm(updated);
+    await loadVersions();
     toast.success("经验已保存");
   } catch (error) {
     toast.error(errorMessage(error));
   } finally {
     saving.value = false;
+  }
+}
+
+const versionOptions = computed(() =>
+  versions.value.map((item) => ({ text: `v${item.version} · ${item.source_label}`, value: item.id })),
+);
+
+function versionTime(createdAt: string | undefined | null): string {
+  return createdAt ? formatDateTime(createdAt) : "—";
+}
+
+async function loadVersions() {
+  const id = selectedId.value;
+  if (id == null) return;
+  versionsLoading.value = true;
+  versionsError.value = "";
+  try {
+    versions.value = (await listExperienceVersions(id)).versions;
+    if (!versions.value.some((item) => item.is_current)) {
+      versions.value.forEach((item) => {
+        if (item.version === Math.max(...versions.value.map((entry) => entry.version))) item.is_current = true;
+      });
+    }
+  } catch (error) {
+    versionsError.value = errorMessage(error);
+  } finally {
+    versionsLoading.value = false;
+  }
+}
+
+async function openSnapshot(version: ExperienceVersionInfo) {
+  const id = selectedId.value;
+  if (id == null) return;
+  snapshotLoading.value = true;
+  snapshotLabel.value = `v${version.version} · ${version.source_label}`;
+  snapshotVersion.value = null;
+  snapshotVisible.value = true;
+  try {
+    const detail = await getExperienceVersion(id, version.id);
+    snapshotVersion.value = detail.content;
+  } catch (error) {
+    toast.error(errorMessage(error));
+    snapshotVisible.value = false;
+  } finally {
+    snapshotLoading.value = false;
+  }
+}
+
+async function openCompare(fromId: string, toId?: string) {
+  const id = selectedId.value;
+  if (id == null) return;
+  compareFrom.value = fromId;
+  compareTo.value = toId ?? "current";
+  compareResult.value = null;
+  compareVisible.value = true;
+  compareLoading.value = true;
+  try {
+    compareResult.value = await compareExperienceVersions(id, compareFrom.value, compareTo.value);
+  } catch (error) {
+    toast.error(errorMessage(error));
+    compareVisible.value = false;
+  } finally {
+    compareLoading.value = false;
+  }
+}
+
+async function confirmRestore(version: ExperienceVersionInfo) {
+  const id = selectedId.value;
+  if (id == null || version.is_current) return;
+  if (!window.confirm(`确定把这条经验恢复到 v${version.version}（${version.source_label}）吗？`)) return;
+  restoring.value = true;
+  try {
+    const updated = await restoreExperience(id, version.id);
+    replaceItem(updated);
+    resetForm(updated);
+    await loadVersions();
+    toast.success("已恢复到此版本");
+  } catch (error) {
+    toast.error(errorMessage(error));
+  } finally {
+    restoring.value = false;
   }
 }
 
@@ -239,6 +345,7 @@ async function toggleScope() {
   try {
     const updated = await updateExperience(item.id, { scope: next });
     replaceItem(updated);
+    await loadVersions();
     toast.success(next === "global" ? "已提升为全局经验" : "已转为项目经验");
   } catch (error) {
     toast.error(errorMessage(error));
@@ -381,6 +488,14 @@ function evidenceRows(item: ExperienceItem | null): { task: string; check: strin
 
 function openRun(id: string) {
   router.push(`/runs/${id}`);
+}
+
+const comparisonSummary = computed(() => compareResult.value?.summary.changed_fields ?? []);
+
+function fieldText(value: unknown): string {
+  if (Array.isArray(value)) return value.join(", ");
+  if (value == null || value === "") return "—";
+  return String(value);
 }
 </script>
 
@@ -618,6 +733,51 @@ function openRun(id: string) {
               </div>
               <p v-else class="muted empty-evidence">这条经验还没有证据记录。</p>
             </section>
+
+            <section class="detail-section">
+              <button type="button" class="section-head section-head--toggle" @click="versionsExpanded = !versionsExpanded">
+                <h3 class="section-title">
+                  修订历史
+                  <span v-if="versions.length" class="version-count">{{ versions.length }}</span>
+                </h3>
+                <AppIcon :name="versionsExpanded ? 'chevron-up' : 'chevron-down'" :size="16" />
+              </button>
+              <template v-if="versionsExpanded">
+                <p v-if="versionsLoading" class="muted">加载中…</p>
+                <p v-else-if="versionsError" class="muted">{{ versionsError }}</p>
+                <p v-else-if="!versions.length" class="muted">这条经验还没有修订记录。</p>
+                <div v-else class="version-list">
+                  <div
+                    v-for="version in versions"
+                    :key="version.id"
+                    class="version-row"
+                    :class="{ 'version-row--current': version.is_current }"
+                  >
+                    <div class="version-main">
+                      <StatusChip
+                        :label="`v${version.version}`"
+                        :tone="version.is_current ? 'success' : 'secondary'"
+                      />
+                      <span v-if="version.is_current" class="version-current">当前</span>
+                      <span class="muted">{{ version.source_label }} · {{ versionTime(version.created_at) }}</span>
+                    </div>
+                    <div class="version-actions">
+                      <VaButton preset="plain" class="ease-btn-text" @click="openSnapshot(version)">查看</VaButton>
+                      <VaButton preset="plain" class="ease-btn-text" @click="openCompare(version.id)">对比当前</VaButton>
+                      <VaButton
+                        v-if="!version.is_current"
+                        preset="plain"
+                        class="ease-btn-text ease-btn-danger"
+                        :loading="restoring"
+                        @click="confirmRestore(version)"
+                      >
+                        恢复
+                      </VaButton>
+                    </div>
+                  </div>
+                </div>
+              </template>
+            </section>
           </template>
 
           <AppEmptyState
@@ -717,6 +877,83 @@ function openRun(id: string) {
           取消
         </VaButton>
         <VaButton class="ease-btn-primary" :loading="deleting" @click="confirmDelete">确认删除</VaButton>
+      </div>
+    </template>
+  </VaModal>
+
+  <VaModal v-model="snapshotVisible" :title="`快照 ${snapshotLabel}`" close-button hide-default-actions>
+    <p v-if="snapshotLoading" class="muted">加载中…</p>
+    <div v-else-if="snapshotVersion" class="snapshot-grid">
+      <div class="field">
+        <span class="field__label">标题</span>
+        <div class="snapshot-value">{{ snapshotVersion.title ?? "—" }}</div>
+      </div>
+      <div class="field">
+        <span class="field__label">类别</span>
+        <div class="snapshot-value">{{ snapshotVersion.category ?? "—" }}</div>
+      </div>
+      <div class="field">
+        <span class="field__label">类型</span>
+        <div class="snapshot-value">{{ snapshotVersion.kind ?? "—" }}</div>
+      </div>
+      <div class="field">
+        <span class="field__label">状态</span>
+        <div class="snapshot-value">{{ snapshotVersion.status ?? "—" }}</div>
+      </div>
+      <div class="field">
+        <span class="field__label">置信度</span>
+        <div class="snapshot-value">{{ snapshotVersion.confidence ?? "—" }}</div>
+      </div>
+      <div class="field">
+        <span class="field__label">作用域</span>
+        <div class="snapshot-value">{{ snapshotVersion.scope ?? "—" }}</div>
+      </div>
+      <div class="field field--full">
+        <span class="field__label">标签</span>
+        <div class="snapshot-value">{{ Array.isArray(snapshotVersion.tags) ? snapshotVersion.tags.join(", ") : (snapshotVersion.tags ?? "—") }}</div>
+      </div>
+      <div class="field field--full">
+        <span class="field__label">适用条件</span>
+        <div class="snapshot-value">{{ snapshotVersion.applicability ?? "—" }}</div>
+      </div>
+      <div class="field field--full">
+        <span class="field__label">经验教训</span>
+        <div class="snapshot-value">{{ snapshotVersion.lesson ?? "—" }}</div>
+      </div>
+    </div>
+    <template #footer>
+      <div class="modal-footer">
+        <VaButton preset="secondary" class="ease-btn-outline" @click="snapshotVisible = false">关闭</VaButton>
+      </div>
+    </template>
+  </VaModal>
+
+  <VaModal v-model="compareVisible" title="版本对比" size="large" close-button hide-default-actions>
+    <div v-if="compareLoading" class="muted compare-loading">对比中…</div>
+    <template v-else-if="compareResult">
+      <div class="compare-meta">
+        <span>
+          从 {{ compareResult.from.label }}（{{ compareResult.from.source }}）对比到
+          {{ compareResult.to.label }}（{{ compareResult.to.source }}）
+        </span>
+        <span v-if="comparisonSummary.length" class="changed-label">变更字段：{{ comparisonSummary.join("、") }}</span>
+        <span v-else class="muted">两个版本内容一致</span>
+      </div>
+      <div v-if="compareResult.fields.length" class="compare-fields">
+        <div v-for="entry in compareResult.fields" :key="entry.field" class="compare-field">
+          <span class="compare-field__label">{{ entry.label }}</span>
+          <div class="compare-field__row">
+            <div class="compare-cell compare-cell--old"><span class="muted">旧</span>{{ fieldText(entry.from) }}</div>
+            <div class="compare-cell compare-cell--new"><span class="muted">新</span>{{ fieldText(entry.to) }}</div>
+          </div>
+        </div>
+      </div>
+      <p v-if="compareResult.unified" class="compare-unified-label muted">行级差异</p>
+      <DiffBlock v-if="compareResult.unified" :diff="compareResult.unified" max-height="300px" />
+    </template>
+    <template #footer>
+      <div class="modal-footer">
+        <VaButton preset="secondary" class="ease-btn-outline" @click="compareVisible = false">关闭</VaButton>
       </div>
     </template>
   </VaModal>
@@ -947,6 +1184,156 @@ function openRun(id: string) {
   text-decoration: underline;
 }
 
+.section-head--toggle {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ease-ink);
+  cursor: pointer;
+  text-align: left;
+}
+
+.version-count {
+  display: inline-flex;
+  margin-left: 6px;
+  min-width: 20px;
+  height: 20px;
+  align-items: center;
+  justify-content: center;
+  padding: 0 6px;
+  border-radius: 10px;
+  background: var(--ease-surface-muted);
+  color: var(--ease-muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.version-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.version-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--ease-line);
+  border-radius: var(--ease-radius-md);
+  background: var(--ease-surface);
+}
+
+.version-row--current {
+  border-color: color-mix(in srgb, var(--ease-accent) 40%, var(--ease-line));
+}
+
+.version-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+
+.version-current {
+  color: var(--ease-accent-ink);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.version-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.snapshot-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.snapshot-value {
+  padding: 6px 8px;
+  border: 1px solid var(--ease-line);
+  border-radius: var(--ease-radius-sm);
+  background: var(--ease-surface-alt);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.compare-loading {
+  padding: 12px 0;
+}
+
+.compare-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  align-items: center;
+  margin-bottom: 12px;
+  font-size: 13px;
+}
+
+.changed-label {
+  color: var(--ease-accent-ink);
+}
+
+.compare-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.compare-field {
+  border: 1px solid var(--ease-line);
+  border-radius: var(--ease-radius-md);
+  padding: 8px 10px;
+}
+
+.compare-field__label {
+  display: block;
+  margin-bottom: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ease-muted);
+}
+
+.compare-field__row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.compare-cell {
+  padding: 6px 8px;
+  border-radius: var(--ease-radius-sm);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.compare-cell--old {
+  background: color-mix(in srgb, var(--ease-danger-soft, #fff5f5) 60%, var(--ease-surface-alt));
+}
+
+.compare-cell--new {
+  background: color-mix(in srgb, var(--ease-success-soft, #f0fff4) 60%, var(--ease-surface-alt));
+}
+
+.compare-unified-label {
+  margin: 12px 0 6px;
+  font-size: 13px;
+}
+
 .evidence-table {
   max-width: 100%;
   overflow-x: auto;
@@ -1005,6 +1392,17 @@ function openRun(id: string) {
   .scope-filter {
     flex: 1 1 140px;
     width: auto;
+  }
+
+  .version-row {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+  }
+
+  .snapshot-grid,
+  .compare-field__row {
+    grid-template-columns: 1fr;
   }
 
   .search-group {
