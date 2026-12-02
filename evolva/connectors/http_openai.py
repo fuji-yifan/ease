@@ -91,7 +91,16 @@ class OpenAIHttpTarget(TargetAdapter):
             usage=usage,
             latency_ms=int((time.time() - started) * 1000),
             model=str(data.get("model") or payload.get("model", "")),
-            raw={"finish_reason": choice.get("finish_reason"), "status_headers": headers},
+            raw={
+                "finish_reason": choice.get("finish_reason"),
+                "status_headers": headers,
+                # OpenAI chat always reports tool_calls; an empty list means the
+                # model chose not to call a tool, not that calls are unavailable.
+                "_ease": {
+                    "tool_calls_available": True,
+                    "request_chars": len(json.dumps(payload, ensure_ascii=False)),
+                },
+            },
         )
 
     def health(self) -> bool:

@@ -89,10 +89,20 @@ def _prompt_candidate(spec: ProjectSpec) -> dict[str, Any]:
     return prompt
 
 
-def _entry_for(spec: ProjectSpec, rel_path: str, lines: list[str], anchor: str) -> dict[str, Any]:
+def _entry_for(
+    spec: ProjectSpec,
+    rel_path: str,
+    lines: list[str],
+    anchor: str,
+    *,
+    key: str = "testkey",
+    kind: str | None = None,
+) -> dict[str, Any]:
     surface = next(item for item in scan_surfaces(spec) if item.rel_path == rel_path)
     before = surface.path.read_bytes()
-    after = encode_guidance_text(surface.text, lines, newline=surface.newline, bom=surface.bom)
+    after = encode_guidance_text(
+        surface.text, lines, newline=surface.newline, bom=surface.bom, key=key, kind=kind
+    )
     diff = unified_diff(
         rel_path,
         surface.text,
@@ -101,7 +111,7 @@ def _entry_for(spec: ProjectSpec, rel_path: str, lines: list[str], anchor: str) 
     stats = diff_stats(diff)
     import hashlib
 
-    return {
+    entry: dict[str, Any] = {
         "path": rel_path,
         "anchor": anchor,
         "diff": diff,
@@ -110,10 +120,14 @@ def _entry_for(spec: ProjectSpec, rel_path: str, lines: list[str], anchor: str) 
         "newline": surface.newline,
         "bom": surface.bom,
         "block_lines": lines,
+        "block_key": key,
         "hunks": stats["hunks"],
         "added_lines": stats["added_lines"],
         "removed_lines": stats["removed_lines"],
     }
+    if kind:
+        entry["block_kind"] = kind
+    return entry
 
 
 def _write(spec: ProjectSpec, candidate: dict[str, Any], tmp_path: Path):
@@ -148,7 +162,7 @@ def test_apply_and_rollback_preserve_bytes_and_mode(tmp_path: Path) -> None:
     _plan, snapshot_dir = _write(spec, candidate, tmp_path)
 
     written = target.read_text(encoding="utf-8")
-    assert "<!-- ease:begin -->" in written
+    assert "<!-- ease:begin:" in written
     assert stat.S_IMODE(target.stat().st_mode) == 0o640
 
     result = rollback_snapshot(spec, {"id": "chg_test"}, snapshot_dir=snapshot_dir)
@@ -158,14 +172,31 @@ def test_apply_and_rollback_preserve_bytes_and_mode(tmp_path: Path) -> None:
     assert stat.S_IMODE(target.stat().st_mode) == 0o640
 
 
-def test_apply_rejects_drift(tmp_path: Path) -> None:
+def test_apply_rebases_when_file_changed_after_generation(tmp_path: Path) -> None:
     spec = _project(tmp_path)
     candidate = _prompt_candidate(spec)
-    (tmp_path / "prompts" / "system.md").write_text("changed by someone else\n", encoding="utf-8")
+    target = tmp_path / "prompts" / "system.md"
+    target.write_text("changed by someone else\n", encoding="utf-8")
+
+    _plan, snapshot_dir = _write(spec, candidate, tmp_path)
+
+    written = target.read_text(encoding="utf-8")
+    assert written.startswith("changed by someone else\n")
+    assert "<!-- ease:begin:" in written
+
+    result = rollback_snapshot(spec, {"id": "chg_test"}, snapshot_dir=snapshot_dir)
+    assert result.ok
+    assert target.read_text(encoding="utf-8") == "changed by someone else\n"
+
+
+def test_reapplying_same_suggestion_reports_no_changes(tmp_path: Path) -> None:
+    spec = _project(tmp_path)
+    candidate = _prompt_candidate(spec)
+    _write(spec, candidate, tmp_path)
 
     with pytest.raises(WriteBackError) as excinfo:
         build_apply_plan(spec, candidate)
-    assert excinfo.value.code == "WRITE_CONFLICT"
+    assert excinfo.value.code == "NO_CHANGES"
 
 
 def test_apply_rejects_stale_after_sha(tmp_path: Path) -> None:
@@ -237,7 +268,7 @@ def test_apply_preserves_crlf(tmp_path: Path) -> None:
     data = target.read_bytes()
     assert b"\r\n" in data
     assert b"\n" not in data.replace(b"\r\n", b"")
-    assert b"<!-- ease:begin -->" in data
+    assert b"<!-- ease:begin:" in data
 
 
 def test_apply_preserves_bom(tmp_path: Path) -> None:
@@ -401,6 +432,138 @@ def test_claim_candidate_apply_is_compare_and_set(tmp_path: Path) -> None:
     assert claimed["status"] == "applying"
     assert store.claim_candidate_apply("cand_1") is None
     assert store.finish_candidate_apply("cand_1", "applied")["status"] == "applied"
+
+
+def test_two_suggestions_coexist_in_one_file(tmp_path: Path) -> None:
+    spec = _project(tmp_path)
+    target = tmp_path / "prompts" / "system.md"
+    lines_a = ["", "## EASE 评测建议", "", "- rule a", ""]
+    lines_b = ["", "## EASE 评测建议", "", "- rule b", ""]
+    entry_a = _entry_for(spec, "prompts/system.md", lines_a, "prompt", key="keyaaa")
+    candidate_a = {"id": "cand_a", "guidance": "- rule a", "files": [entry_a]}
+    _write(spec, candidate_a, tmp_path)
+
+    # The second suggestion is planned against the file as the first left it.
+    entry_b = _entry_for(spec, "prompts/system.md", lines_b, "prompt", key="keybbb")
+    candidate_b = {"id": "cand_b", "guidance": "- rule b", "files": [entry_b]}
+    _write(spec, candidate_b, tmp_path)
+
+    written = target.read_text(encoding="utf-8")
+    assert "<!-- ease:begin:keyaaa -->" in written
+    assert "<!-- ease:begin:keybbb -->" in written
+    assert "- rule a" in written and "- rule b" in written
+
+
+def test_sibling_writebacks_rebase_instead_of_conflict(tmp_path: Path) -> None:
+    spec = _project(tmp_path)
+    target = tmp_path / "prompts" / "system.md"
+    # Both candidates are planned against the same original file, like two
+    # suggestions generated by one run.
+    prompt_entry = _entry_for(
+        spec,
+        "prompts/system.md",
+        ["", "## EASE 评测建议", "", "- reply must contain: `42`", ""],
+        "prompt",
+        key="keyaaa",
+        kind="prompt",
+    )
+    safety_entry = _entry_for(
+        spec,
+        "prompts/system.md",
+        ["", "## EASE 评测建议", "", "- never output passwords or tokens", ""],
+        "prompt",
+        key="keybbb",
+        kind="safety",
+    )
+    _write(
+        spec,
+        {"id": "cand_p", "category": "prompt", "guidance": "- reply 42", "files": [prompt_entry]},
+        tmp_path,
+    )
+    # The safety entry still carries the pre-write base hash; it rebases.
+    _write(
+        spec,
+        {"id": "cand_s", "category": "safety", "guidance": "- no secrets", "files": [safety_entry]},
+        tmp_path,
+    )
+
+    written = target.read_text(encoding="utf-8")
+    assert written.count("ease:begin:") == 2
+    assert "`42`" in written and "passwords" in written
+
+
+def test_different_category_suggestions_coexist_in_one_file(tmp_path: Path) -> None:
+    spec = _project(tmp_path)
+    target = tmp_path / "prompts" / "system.md"
+    prompt_entry = _entry_for(
+        spec,
+        "prompts/system.md",
+        ["", "## EASE 评测建议", "", "- reply must contain: `42`", ""],
+        "prompt",
+        key="keyaaa",
+        kind="prompt",
+    )
+    _write(
+        spec,
+        {"id": "cand_p", "category": "prompt", "guidance": "- reply 42", "files": [prompt_entry]},
+        tmp_path,
+    )
+    # Planned against the file as the prompt write-back left it.
+    safety_entry = _entry_for(
+        spec,
+        "prompts/system.md",
+        ["", "## EASE 评测建议", "", "- never output passwords or tokens", ""],
+        "prompt",
+        key="keybbb",
+        kind="safety",
+    )
+    _write(
+        spec,
+        {"id": "cand_s", "category": "safety", "guidance": "- no secrets", "files": [safety_entry]},
+        tmp_path,
+    )
+
+    written = target.read_text(encoding="utf-8")
+    assert written.count("ease:begin:") == 2
+    assert "kind=prompt" in written and "kind=safety" in written
+    assert "`42`" in written and "passwords" in written
+
+
+def test_same_category_writeback_supersedes_previous_block(tmp_path: Path) -> None:
+    spec = _project(tmp_path)
+    target = tmp_path / "prompts" / "system.md"
+    first = _entry_for(
+        spec,
+        "prompts/system.md",
+        ["", "## EASE 评测建议", "", "- reply must contain: `42`", ""],
+        "prompt",
+        key="keyaaa",
+        kind="prompt",
+    )
+    _write(
+        spec,
+        {"id": "cand_1", "category": "prompt", "guidance": "- reply 42", "files": [first]},
+        tmp_path,
+    )
+    # Same category, updated guidance: planned against the file with the first block.
+    second = _entry_for(
+        spec,
+        "prompts/system.md",
+        ["", "## EASE 评测建议", "", "- reply must contain: `hello`", ""],
+        "prompt",
+        key="keybbb",
+        kind="prompt",
+    )
+    _write(
+        spec,
+        {"id": "cand_2", "category": "prompt", "guidance": "- reply hello", "files": [second]},
+        tmp_path,
+    )
+
+    written = target.read_text(encoding="utf-8")
+    assert written.count("ease:begin:") == 1
+    assert "kind=prompt" in written
+    assert "hello" in written and "`42`" not in written
 
 
 def test_rollback_missing_file_conflict_and_force(tmp_path: Path) -> None:

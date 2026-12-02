@@ -59,6 +59,7 @@ class JsonHttpTarget(TargetAdapter):
             str(key): str(value) for key, value in dict(scenario_aliases or {}).items()
         }
         self._session_id = ""
+        self._session_task_id = ""
 
     def capabilities(self) -> Capabilities:
         caps = {Capability.RUN}
@@ -68,6 +69,11 @@ class JsonHttpTarget(TargetAdapter):
 
     def run(self, request: RunRequest) -> Trajectory:
         started = time.time()
+        if self.session_mode == "task" and request.task_id != self._session_task_id:
+            # Session continuity is scoped to one task: its turns share the
+            # captured session id, the next task starts a fresh conversation.
+            self._session_id = ""
+            self._session_task_id = request.task_id
         payload = self._build_payload(request)
         if self.stream_spec is not None:
             trajectory = self._run_stream(payload, request.timeout_s)
@@ -75,6 +81,14 @@ class JsonHttpTarget(TargetAdapter):
             trajectory = self._run_json(payload, request.timeout_s)
         trajectory.latency_ms = int((time.time() - started) * 1000)
         trajectory.model = trajectory.model or self.model
+        trajectory.raw = dict(trajectory.raw or {})
+        trajectory.raw["_ease"] = {
+            # SSE chat routes can emit tool events opportunistically; JSON routes
+            # only expose calls when the manifest maps a tool_calls path.
+            "tool_calls_available": self.stream_spec is not None
+            or bool(self.response_spec.get("tool_calls")),
+            "request_chars": len(json.dumps(payload, ensure_ascii=False)),
+        }
         return trajectory
 
     def health(self) -> bool:
@@ -99,7 +113,7 @@ class JsonHttpTarget(TargetAdapter):
             "task_id": request.task_id,
             "messages": request.messages,
             "model": self.model or str(request.metadata.get("model", "")),
-            "session_id": self._session_id if self.session_mode == "reuse" else "",
+            "session_id": self._session_id if self.session_mode in {"reuse", "task"} else "",
         }
         task = request.metadata.get("task")
         if isinstance(task, dict):

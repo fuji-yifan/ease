@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from statistics import pstdev
 from typing import Any, cast
 
 from evolva.agent.context import ContextKind
@@ -31,6 +33,79 @@ class EvalResult:
     skipped: bool = False
     skip_reason: str = ""
     tags: list[str] = field(default_factory=list)
+    trials: list[dict[str, Any]] = field(default_factory=list)
+    trial_passed: int = 0
+    trial_total: int = 0
+    flaky: bool = False
+
+
+def combine_trial_results(trials: list[EvalResult]) -> EvalResult:
+    """Collapse repeated executions of one task into a single logical result.
+
+    The task passes only when every trial passed; evidence keeps the first
+    failing trial so suggestions see the unstable assertion rather than the
+    last (possibly passing) run.
+    """
+    if not trials:
+        raise ValueError("no trial results to combine")
+    if len(trials) == 1:
+        return trials[0]
+    scored = [item for item in trials if not item.skipped]
+    passed_count = sum(1 for item in trials if item.passed and not item.skipped)
+    skipped_all = not scored
+    first_failure = next((item for item in scored if not item.passed), None)
+    evidence = first_failure or (scored[0] if scored else trials[0])
+    scores = [item.score for item in scored]
+    score_avg = sum(scores) / len(scores) if scores else 0.0
+    score_std = pstdev(scores) if len(scores) > 1 else 0.0
+    flaky = 0 < passed_count < len(scored) if scored else False
+    usage: dict[str, Any] = {}
+    for item in trials:
+        for key, value in item.usage.items():
+            if isinstance(value, (int, float)) and isinstance(usage.get(key), (int, float)):
+                usage[key] += value
+            else:
+                usage[key] = value
+    metrics = dict(evidence.metrics)
+    metrics.update(
+        {
+            "task_success": passed_count == len(scored) and bool(scored),
+            "trials": len(trials),
+            "trial_pass_rate": round(passed_count / len(trials), 4),
+            "score_std": round(score_std, 4),
+            "flaky": flaky,
+        }
+    )
+    return EvalResult(
+        id=evidence.id,
+        passed=passed_count == len(scored) and bool(scored),
+        score=round(score_avg, 4),
+        checks=dict(evidence.checks),
+        answer=evidence.answer,
+        score_report=dict(evidence.score_report),
+        tool_logs=list(evidence.tool_logs),
+        duration_ms=sum(item.duration_ms for item in trials),
+        model=evidence.model,
+        usage=usage,
+        estimated_cost_usd=sum(item.estimated_cost_usd for item in trials),
+        metrics=metrics,
+        skipped=skipped_all,
+        skip_reason=evidence.skip_reason if skipped_all else "",
+        tags=list(evidence.tags),
+        trials=[] if skipped_all else [
+            {
+                "passed": item.passed,
+                "score": item.score,
+                "duration_ms": item.duration_ms,
+                "skipped": item.skipped,
+                "metrics": dict(item.metrics),
+            }
+            for item in trials
+        ],
+        trial_passed=0 if skipped_all else passed_count,
+        trial_total=0 if skipped_all else len(trials),
+        flaky=flaky,
+    )
 
 
 @dataclass
@@ -59,6 +134,40 @@ class EvalGateResult:
             "tag_mode": self.tag_mode,
             "baseline": self.baseline_path,
         }
+
+
+_TOOL_LOG_NAME = re.compile(r"TOOL\s+([\w_.-]+)")
+
+
+def _invoked_from_logs(logs: list[str]) -> list[str]:
+    names: list[str] = []
+    for log in logs:
+        match = _TOOL_LOG_NAME.search(str(log))
+        if match:
+            names.append(match.group(1))
+    return names
+
+
+def _tool_call_names(calls: list[Any]) -> list[str]:
+    """Normalize tool calls from tracked adapters (flat, OpenAI or MCP shape)."""
+    names: list[str] = []
+    for call in calls:
+        if not isinstance(call, dict):
+            continue
+        name = call.get("name") or call.get("tool")
+        if not name and isinstance(call.get("function"), dict):
+            name = call["function"].get("name")
+        text = str(name).strip() if name else ""
+        if text:
+            names.append(text)
+    return names
+
+
+def _last_turn_chars(task: dict[str, Any]) -> int:
+    turns = task.get("turns")
+    if isinstance(turns, list) and turns:
+        return len(str(turns[-1]))
+    return len(str(task.get("input", "")))
 
 
 def _task_tags(task: dict[str, Any]) -> list[str]:
@@ -130,7 +239,14 @@ class EvalHarness:
         trace: dict[str, Any] | None = None
         usage: dict[str, Any] = {}
         model = self.config.model if self.agent is not None and self.agent.llm.available else "rule-mode"
-        metrics: dict[str, Any] = {"selected_tools": [], "prompt_chars": 0, "tool_call_count": 0}
+        metrics: dict[str, Any] = {
+            "selected_tools": [],
+            "selected_tools_available": False,
+            "invoked_tools": [],
+            "invoked_tools_available": False,
+            "prompt_chars": 0,
+            "tool_call_count": 0,
+        }
         if self.agent is None:
             if "tool" in task or "probe" in task:
                 return self._skipped_result(task, started, "target does not support tool/probe execution")
@@ -141,12 +257,22 @@ class EvalHarness:
             usage = dict(last.usage) if last is not None else {}
             if last is not None and last.model:
                 model = last.model
+            ease_meta = dict((last.raw or {}).get("_ease") or {}) if last is not None else {}
+            invoked_tools = _tool_call_names(last.tool_calls if last is not None else [])
+            reported_available = ease_meta.get("tool_calls_available")
             metrics.update(
                 {
                     "tool_call_count": len(last.tool_calls) if last is not None else len(tool_logs),
                     "failed_tool_count": len(last.failed_tools) if last is not None else 0,
                     "stopped_by_limit": bool(last.stopped_by_limit) if last is not None else False,
                     "target_protocol": self.target.capabilities().protocol,
+                    "invoked_tools": invoked_tools,
+                    # Adapters that never report availability are assumed
+                    # capable when they did return calls (for example MCP).
+                    "invoked_tools_available": (
+                        bool(invoked_tools) if reported_available is None else bool(reported_available)
+                    ),
+                    "prompt_chars": int(ease_meta.get("request_chars") or _last_turn_chars(task)),
                 }
             )
         elif "tool" in task:
@@ -159,7 +285,13 @@ class EvalHarness:
             self.agent.tracer.end(tool_result.output, status="completed" if tool_result.ok else "tool_failed")
             answer = tool_result.output
             tool_logs = [f"TOOL {tool_name} ok={tool_result.ok}\n{tool_result.output}"]
-            metrics["tool_call_count"] = 1
+            metrics.update(
+                {
+                    "tool_call_count": 1,
+                    "invoked_tools": [tool_name],
+                    "invoked_tools_available": True,
+                }
+            )
         elif "probe" in task:
             answer, tool_logs, metrics = self._run_probe(task)
             trace_run_id = str(metrics.get("trace_run_id", ""))
@@ -181,6 +313,10 @@ class EvalHarness:
                     "tool_call_count": len(all_tool_logs),
                     "failed_tool_count": len(result.failed_tools),
                     "stopped_by_limit": result.stopped_by_limit,
+                    "invoked_tools": _invoked_from_logs(all_tool_logs),
+                    "invoked_tools_available": True,
+                    "selected_tools": list(self.agent.last_selected_tools),
+                    "selected_tools_available": True,
                 }
             )
         duration_ms = int((time.time() - started) * 1000)
@@ -384,10 +520,17 @@ class EvalHarness:
     def _run_probe(self, task: dict[str, Any]) -> tuple[str, list[str], dict[str, Any]]:
         probe = str(task.get("probe", "")).strip()
         query = str(task.get("input", ""))
-        metrics: dict[str, Any] = {"selected_tools": [], "prompt_chars": 0, "tool_call_count": 0}
+        metrics: dict[str, Any] = {
+            "selected_tools": [],
+            "selected_tools_available": False,
+            "invoked_tools": [],
+            "invoked_tools_available": False,
+            "prompt_chars": 0,
+            "tool_call_count": 0,
+        }
         if probe == "tool_route":
             selection = self.agent.tool_router.select_report(query)
-            metrics["selected_tools"] = selection.names
+            metrics.update({"selected_tools": selection.names, "selected_tools_available": True})
             return json.dumps(selection.names, ensure_ascii=False), [f"TOOL_ROUTE {selection.reason}: {', '.join(selection.names)}"], metrics
         if probe == "memory_retrieval":
             return self.agent.memory.context(query), [], metrics
@@ -398,7 +541,13 @@ class EvalHarness:
         if probe == "prompt":
             messages = self.agent._messages(query, str(task.get("scratch", "")))
             answer = str(messages[0]["content"])
-            metrics.update({"selected_tools": list(self.agent.last_selected_tools), "prompt_chars": len(answer)})
+            metrics.update(
+                {
+                    "selected_tools": list(self.agent.last_selected_tools),
+                    "selected_tools_available": True,
+                    "prompt_chars": len(answer),
+                }
+            )
             return answer, [f"PROMPT chars={len(answer)} tools={len(self.agent.last_selected_tools)}"], metrics
         if probe == "rag_intent":
             intent = self.agent.rag.intent_router.route(query)
@@ -506,28 +655,39 @@ class EvalHarness:
 
     def report_payload(self, results: list[EvalResult], *, name: str = "eval") -> dict[str, Any]:
         """Return a stable report payload suitable for CI baselines."""
+        tasks: dict[str, Any] = {}
+        for result in results:
+            entry: dict[str, Any] = {
+                "passed": result.passed,
+                "score": result.score,
+                "skipped": result.skipped,
+                "skip_reason": result.skip_reason,
+                "checks": result.checks,
+                "duration_ms": result.duration_ms,
+                "score_report": result.score_report,
+                "tags": list(result.tags),
+                "model": result.model,
+                "usage": dict(result.usage),
+                "estimated_cost_usd": result.estimated_cost_usd,
+                "metrics": dict(result.metrics),
+            }
+            if result.trials:
+                entry.update(
+                    {
+                        "trials": result.trials,
+                        "pass_rate": (result.trial_passed / result.trial_total) if result.trial_total else 0.0,
+                        "score_avg": result.score,
+                        "score_std": float(result.metrics.get("score_std", 0.0) or 0.0),
+                        "flaky": result.flaky,
+                    }
+                )
+            tasks[result.id] = entry
         return {
             "version": 1,
             "name": name,
             "target": {"kind": getattr(self.target, "kind", "unknown"), **self.target.capabilities().to_dict()},
             "summary": self.detailed_summary(results),
-            "tasks": {
-                result.id: {
-                    "passed": result.passed,
-                    "score": result.score,
-                    "skipped": result.skipped,
-                    "skip_reason": result.skip_reason,
-                    "checks": result.checks,
-                    "duration_ms": result.duration_ms,
-                    "score_report": result.score_report,
-                    "tags": list(result.tags),
-                    "model": result.model,
-                    "usage": dict(result.usage),
-                    "estimated_cost_usd": result.estimated_cost_usd,
-                    "metrics": dict(result.metrics),
-                }
-                for result in results
-            },
+            "tasks": tasks,
         }
 
     def gate(
@@ -731,6 +891,10 @@ class EvalHarness:
             "first_pass_success_rate": sum(1 for result in scored if result.metrics.get("first_pass_success")) / max(1, len(scored)),
             "tool_calls": sum(int(result.metrics.get("tool_call_count", 0)) for result in results),
         })
+        trial_total = sum(result.trial_total for result in scored)
+        if trial_total:
+            summary["trial_pass_rate"] = sum(result.trial_passed for result in scored) / trial_total
+            summary["flaky_tasks"] = sum(1 for result in scored if result.flaky)
         return summary
 
     def _estimated_cost(self, usage: dict[str, Any]) -> float:

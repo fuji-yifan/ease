@@ -237,6 +237,7 @@ const form = reactive({
   max_duration_s: "",
   max_total_tokens: "",
   max_cost_usd: "",
+  trials: "1",
 });
 
 const selectedTarget = computed(
@@ -421,6 +422,11 @@ async function startRun() {
   }
   const budget = buildBudget();
   if (budget === null) return;
+  const trials = Number(form.trials || "1");
+  if (!Number.isInteger(trials) || trials < 1 || trials > 3) {
+    toast.warning("重复执行次数必须为 1–3");
+    return;
+  }
   starting.value = true;
   try {
     const run = await createRun({
@@ -428,6 +434,7 @@ async function startRun() {
       target: form.target,
       taskset: form.taskset,
       ...(budget ? { budget } : {}),
+      ...(trials > 1 ? { trials } : {}),
     });
     store.rememberProjectTaskset(project.value.id, form.taskset);
     router.push(`/runs/${run.id}`);
@@ -665,8 +672,12 @@ safety:
             />
           </label>
         </div>
-        <AppCollapse title="高级预算（可选）" class="block-gap">
+        <AppCollapse title="高级设置（可选）" class="block-gap">
           <div class="budget-form">
+            <label class="field">
+              <span class="field__label">每任务重复次数（1–3）</span>
+              <VaInput v-model="form.trials" type="number" min="1" max="3" placeholder="1" />
+            </label>
             <label class="field">
               <span class="field__label">最多任务数</span>
               <VaInput v-model="form.max_tasks" type="number" min="0" placeholder="不限" />
@@ -685,7 +696,8 @@ safety:
             </label>
           </div>
           <p class="page-sub muted hint">
-            留空表示不限制。任一上限命中后，剩余任务标记为 skipped，本次评测仍会正常结束并产出部分报告。
+            预算留空表示不限制，任一上限命中后剩余任务标记为 skipped。每任务重复 2–3 次可检测不稳定
+            任务（成本按实际调用累计）。
           </p>
         </AppCollapse>
         <VaAlert

@@ -123,6 +123,7 @@ export interface Run {
   gate_config?: { gate: GateConfig | null; error: string } | null;
   taskset_version_info?: TasksetVersionInfo | null;
   budget?: RunBudget;
+  trials?: number;
 }
 
 export interface RunBudgetState {
@@ -226,6 +227,8 @@ export interface RunSummary {
   dimensions?: Record<string, number>;
   risk_vetoes?: number;
   budget?: RunBudgetState;
+  flaky_tasks?: number;
+  trial_pass_rate?: number;
   [key: string]: unknown;
 }
 
@@ -301,6 +304,14 @@ export interface RunEvent {
   created_at: string;
 }
 
+export interface TrialResult {
+  passed: boolean;
+  score: number;
+  duration_ms: number;
+  skipped?: boolean;
+  metrics?: Record<string, unknown>;
+}
+
 export interface TaskResult {
   passed: boolean;
   score: number;
@@ -314,6 +325,11 @@ export interface TaskResult {
   estimated_cost_usd?: number;
   metrics?: Record<string, unknown>;
   attribution?: Attribution;
+  trials?: TrialResult[];
+  pass_rate?: number;
+  score_avg?: number;
+  score_std?: number;
+  flaky?: boolean;
   score_report: {
     score: number;
     passed: boolean;
@@ -394,15 +410,36 @@ export interface VerificationTask {
   skipped: boolean;
 }
 
+export interface VerificationGroup {
+  task_ids: string[];
+  before_avg: number | null;
+  after_avg: number | null;
+  delta: number | null;
+  regressions: string[];
+}
+
+export type VerificationVerdict = "verified" | "weak" | "rejected" | "unsupported" | "error";
+
 export interface Verification {
   candidate_id?: string;
   status: string;
   ok: boolean;
+  verdict?: VerificationVerdict | string;
   detail?: string;
   before_avg?: number;
   after_avg?: number;
   delta?: number;
   tasks?: VerificationTask[];
+  groups?: {
+    affected: VerificationGroup;
+    regression: VerificationGroup;
+    holdout: VerificationGroup;
+  };
+  holdout_missing?: boolean;
+  no_regression?: boolean;
+  improved?: boolean;
+  kept?: boolean;
+  settings?: Record<string, number>;
   overlay?: string;
 }
 
@@ -519,6 +556,10 @@ export interface Suggestion {
   status?: CandidateStatus | string;
   verification?: Verification;
   related_experience?: ExperienceItem[];
+  guidance_style?: "abstract" | "literal" | string;
+  overfit_risk?: "low" | "medium" | "high" | string;
+  literal_matches?: number;
+  used_experience?: { id: number; title: string; similarity?: number }[];
 }
 
 export interface ChangeFile {
@@ -552,7 +593,16 @@ export interface ChangeEval {
   after_avg?: number;
   delta?: number;
   ok?: boolean;
+  verdict?: VerificationVerdict | string;
+  degraded?: boolean;
+  holdout_missing?: boolean;
   regressions?: string[];
+  groups?: {
+    affected: VerificationGroup;
+    regression: VerificationGroup;
+    holdout: VerificationGroup;
+  };
+  settings?: Record<string, number>;
   tasks?: VerificationTask[];
   detail?: string;
   started_at?: string;
@@ -632,6 +682,44 @@ export interface TasksetPreview {
   errors: { line: number; error: string }[];
 }
 
+export interface TasksetCoverageAgent {
+  name: string;
+  scenarios: string[];
+  covered: boolean;
+  count: number;
+  source?: "override" | "frontmatter" | "guessed" | string;
+  confidence?: "high" | "medium" | "low" | string;
+}
+
+export interface TasksetCoverageAxis {
+  axis: string;
+  label: string;
+  covered: boolean;
+  count: number;
+}
+
+export interface TasksetCoverage {
+  agents: TasksetCoverageAgent[];
+  axes: TasksetCoverageAxis[];
+  missing: string[];
+  source?: "override" | "frontmatter" | "guessed" | "none" | string;
+  notes?: string;
+}
+
+export interface TasksetQualityWarning {
+  code: string;
+  task_id: string;
+  severity: "warning" | "error";
+  message: string;
+}
+
+export interface TasksetQuality {
+  score: number;
+  errors: number;
+  warnings: TasksetQualityWarning[];
+  dropped: string[];
+}
+
 export interface TasksetDraft {
   tasks: Record<string, unknown>[];
   jsonl: string;
@@ -641,6 +729,8 @@ export interface TasksetDraft {
   llm_used: boolean;
   project_id: string;
   suggested_path: string;
+  coverage?: TasksetCoverage | null;
+  quality?: TasksetQuality | null;
 }
 
 export interface TasksetSaveResult {

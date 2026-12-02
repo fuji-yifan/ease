@@ -544,42 +544,6 @@ select {
   opacity: 0;
 }
 
-.ease-sidebar__foot {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  justify-content: flex-start;
-  width: 100%;
-  margin-top: auto;
-  padding: 16px 0 0;
-  color: var(--ease-muted);
-  font-size: 12px;
-  line-height: 1.4;
-  overflow: hidden;
-}
-
-.ease-sidebar__foot-dot {
-  flex: none;
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--ease-accent);
-}
-
-.ease-sidebar__foot-label {
-  min-width: 0;
-  max-width: 180px;
-  overflow: hidden;
-  white-space: nowrap;
-  opacity: 1;
-  transition: opacity 0.12s ease;
-}
-
-.ease-sidebar.collapsed .ease-sidebar__foot-label {
-  max-width: 0;
-  opacity: 0;
-}
-
 .ease-sidebar-backdrop {
   display: none;
 }
@@ -617,24 +581,6 @@ select {
   max-width: 1440px;
   margin: 0 auto;
   padding: 0 0 48px;
-}
-
-.ease-footer {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 24px 0 8px;
-  color: var(--ease-muted);
-  font-size: 12px;
-}
-
-.ease-footer::before {
-  content: "";
-  flex: none;
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--ease-accent);
 }
 
 /* ---------- breadcrumbs ---------- */
@@ -1507,10 +1453,6 @@ select {
   .ease-main {
     padding: 0 0 40px;
   }
-
-  .ease-footer {
-    padding: 24px 0 8px;
-  }
 }
 
 @media (max-width: 639px) {
@@ -1597,10 +1539,6 @@ select {
 
   .stat-grid > .stat:last-child:nth-child(odd) {
     grid-column: span 2;
-  }
-
-  .ease-footer {
-    padding: 24px 0 8px;
   }
 
   /* Column widths would force an empty table to scroll; drop the header so the empty state fits. */

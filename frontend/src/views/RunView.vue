@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useRouter } from "vue-router";
 
 import AppIcon from "../components/AppIcon.vue";
@@ -24,6 +24,11 @@ const router = useRouter();
 const toast = useAppToast();
 
 const run = ref<Run | null>(null);
+const tasksetFileName = computed(() => {
+  const path = run.value?.taskset_path ?? "";
+  if (!path) return "";
+  return path.split(/[\\/]/).pop() || path;
+});
 const events = ref<RunEvent[]>([]);
 const report = ref<Report | null>(null);
 const reportError = ref("");
@@ -40,6 +45,12 @@ const stickToBottom = ref(true);
 const unseenEvents = ref(0);
 const totalTasks = ref<number | null>(null);
 
+// The results table mirrors the event list: pinned to the newest row while a
+// run streams in, with a jump button once the user scrolls up.
+const resultsTableRef = ref<{ $el?: HTMLElement } | null>(null);
+const stickToResults = ref(true);
+const unseenResults = ref(0);
+
 type Tone = "primary" | "success" | "warning" | "danger" | "info" | "secondary";
 
 interface TaskRow {
@@ -52,6 +63,8 @@ interface TaskRow {
   reason: string;
   attribution: string;
   vetoed: boolean;
+  flaky: boolean;
+  trialText: string;
 }
 
 let timer: number | undefined;
@@ -91,6 +104,8 @@ const liveTasks = computed<TaskRow[]>(() => {
           reason: "",
           attribution: "",
           vetoed: false,
+          flaky: false,
+          trialText: "",
         });
       }
     } else if (event.type === "task_done") {
@@ -98,6 +113,7 @@ const liveTasks = computed<TaskRow[]>(() => {
       const failedChecks = Array.isArray(event.payload.failed_checks)
         ? event.payload.failed_checks.map(String).filter(Boolean).join(", ")
         : "";
+      const trials = Array.isArray(event.payload.trials) ? event.payload.trials : [];
       rows.set(taskId, {
         id: taskId,
         state: "done",
@@ -108,6 +124,8 @@ const liveTasks = computed<TaskRow[]>(() => {
         reason: status === "skipped" ? String(event.payload.skip_reason ?? "") : failedChecks,
         attribution: typeof event.payload.attribution === "string" ? event.payload.attribution : "",
         vetoed: Boolean(event.payload.vetoed),
+        flaky: Boolean(event.payload.flaky),
+        trialText: trialText(trials),
       });
     }
   }
@@ -123,6 +141,7 @@ const liveSummary = computed(() => {
     passed: done.filter((row) => row.passed).length,
     failed: done.filter((row) => !row.passed && !row.skipped).length,
     skipped: done.filter((row) => row.skipped).length,
+    flaky: done.filter((row) => row.flaky).length,
     avg: scored.length ? scored.reduce((sum, row) => sum + row.score, 0) / scored.length : null,
   };
 });
@@ -140,6 +159,8 @@ const taskRows = computed<TaskRow[]>(() => {
     reason: result.skipped ? result.skip_reason : failedChecks(result),
     attribution: attributionFor(id, result),
     vetoed: (result.score_report?.vetoes?.length ?? 0) > 0,
+    flaky: result.flaky === true,
+    trialText: trialText(result.trials ?? []),
   }));
 });
 
@@ -242,6 +263,7 @@ const summary = computed(() => {
       passed: Number(finalSummary.passed ?? 0),
       failed: Number(finalSummary.failed ?? 0),
       skipped: Number(finalSummary.skipped ?? 0),
+      flaky: Number(finalSummary.flaky_tasks ?? 0),
       avgScore:
         typeof finalSummary.avg_score === "number" ? finalSummary.avg_score.toFixed(2) : "—",
     };
@@ -254,6 +276,7 @@ const summary = computed(() => {
     passed: live.passed,
     failed: live.failed,
     skipped: live.skipped,
+    flaky: live.flaky,
     avgScore: live.avg === null ? "—" : live.avg.toFixed(2),
   };
 });
@@ -283,7 +306,7 @@ const ringStyle = computed(() => ({ "--ring-value": `${passRate.value * 3.6}deg`
 
 const resultColumns = [
   { key: "id", label: "任务", width: 200 },
-  { key: "status", label: "状态", width: 76 },
+  { key: "status", label: "状态", width: 170 },
   { key: "score", label: "得分", width: 64, thAlign: "right" as const, tdAlign: "right" as const },
   { key: "duration", label: "耗时", width: 84, thAlign: "right" as const, tdAlign: "right" as const },
   { key: "attribution", label: "归因", width: 104 },
@@ -291,6 +314,9 @@ const resultColumns = [
 ];
 
 onMounted(async () => {
+  // Components do not fall through native events reliably; bind scroll on the
+  // VaDataTable root (the virtual-scroller shell) directly.
+  resultsTableRef.value?.$el?.addEventListener("scroll", onResultsScroll, { passive: true });
   await refresh();
   try {
     events.value = await listEvents(props.id);
@@ -306,6 +332,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   document.removeEventListener("visibilitychange", onVisibilityChange);
+  resultsTableRef.value?.$el?.removeEventListener("scroll", onResultsScroll);
   stopLive();
 });
 
@@ -398,6 +425,35 @@ function scrollEventsToBottom(behavior: ScrollBehavior = "auto") {
   });
 }
 
+function onResultsScroll() {
+  const el = resultsTableRef.value?.$el;
+  if (!el) return;
+  const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= 24;
+  stickToResults.value = nearBottom;
+  if (nearBottom) unseenResults.value = 0;
+}
+
+function scrollResultsToBottom() {
+  void nextTick(() => {
+    // The VaDataTable root is the virtual-scroller shell with overflow:auto,
+    // so it is the scroll container to move.
+    const el = resultsTableRef.value?.$el;
+    if (!el) return;
+    el.scrollTo({ top: el.scrollHeight });
+    stickToResults.value = true;
+    unseenResults.value = 0;
+  });
+}
+
+watch(
+  () => taskRows.value.length,
+  (now, before) => {
+    if (now <= (before ?? 0)) return;
+    if (stickToResults.value) scrollResultsToBottom();
+    else unseenResults.value += now - (before ?? 0);
+  },
+);
+
 async function refresh() {
   try {
     run.value = await getRun(props.id);
@@ -483,6 +539,7 @@ async function rerun() {
       target: target.name,
       taskset: current.taskset_path,
       ...(current.taskset_version_id ? { taskset_version_id: current.taskset_version_id } : {}),
+      ...(Number(current.trials ?? 1) > 1 ? { trials: Number(current.trials) } : {}),
     });
     router.push(`/runs/${next.id}`);
   } catch (error) {
@@ -498,6 +555,12 @@ function failedChecks(result: TaskResult): string {
     .filter((item) => !item.passed && !item.skipped)
     .map((item) => item.name)
     .join(", ");
+}
+
+function trialText(trials: Array<{ passed?: unknown }>): string {
+  if (trials.length <= 1) return "";
+  const passed = trials.filter((item) => item.passed === true).length;
+  return passed === trials.length ? `${trials.length} 次全过` : `${passed}/${trials.length} 次通过`;
 }
 
 function eventText(event: RunEvent): string {
@@ -528,13 +591,29 @@ function eventTone(event: RunEvent): Tone {
 <template>
   <AppPageHeader title="评测运行" back @back="router.back()">
     <template #meta>
-      <p class="page-sub mono run-meta">
-        {{ props.id }}
-        <span v-if="run?.taskset_path"> · {{ run.taskset_path }}</span>
-        <span v-if="run?.taskset_version_id">
-          · v{{ run.taskset_version }} · {{ (run.taskset_hash ?? "").slice(0, 8) }}
-        </span>
-      </p>
+      <div class="run-meta">
+        <span class="run-meta__id mono">{{ props.id }}</span>
+        <div v-if="run" class="run-meta__chips">
+          <StatusChip
+            v-if="run.taskset_path"
+            :label="`任务集 ${tasksetFileName}`"
+            tone="info"
+            :title="`任务集文件：${run.taskset_path}`"
+          />
+          <StatusChip
+            v-if="run.taskset_version_id"
+            :label="`任务集快照 v${run.taskset_version}`"
+            tone="info"
+            title="本次评测固定在开始时的任务集快照上，之后修改任务集文件不影响本次结果"
+          />
+          <StatusChip
+            v-if="run.taskset_hash"
+            :label="`内容指纹 ${run.taskset_hash.slice(0, 8)}`"
+            tone="secondary"
+            :title="`任务集内容 sha256：${run.taskset_hash}`"
+          />
+        </div>
+      </div>
     </template>
     <template #actions>
       <StatusChip :label="statusMeta.label" :tone="statusMeta.tone" />
@@ -600,12 +679,6 @@ function eventTone(event: RunEvent): Tone {
         <h2 class="run-summary__title">
           {{ summary.passed }} / {{ summary.total }} 个任务通过
         </h2>
-        <p class="page-sub">
-          已完成 {{ summary.done }} / {{ summary.total }}
-          <template v-if="summary.running"> · 进行中 {{ summary.running }}</template>
-          · 平均分 {{ summary.avgScore }} · 失败 {{ summary.failed }} 个 · 能力缺失跳过
-          {{ summary.skipped }} 个。
-        </p>
         <VaAlert v-if="budgetState" color="warning" border="left" class="budget-alert">
           <p>
             预算耗尽：{{ budgetLabel }}<template v-if="budgetState.skipped_tasks">
@@ -615,9 +688,9 @@ function eventTone(event: RunEvent): Tone {
         </VaAlert>
       </div>
       <div class="mini-stats">
-        <div class="mini-stat">
-          <span>任务总数</span>
-          <strong>{{ summary.total }}</strong>
+        <div v-if="summary.running" class="mini-stat">
+          <span>进行中</span>
+          <strong class="tone-warning">{{ summary.running }}</strong>
         </div>
         <div class="mini-stat">
           <span>通过</span>
@@ -630,6 +703,10 @@ function eventTone(event: RunEvent): Tone {
         <div class="mini-stat">
           <span>跳过</span>
           <strong class="tone-muted">{{ summary.skipped }}</strong>
+        </div>
+        <div v-if="summary.flaky" class="mini-stat">
+          <span>不稳定</span>
+          <strong class="tone-warning">{{ summary.flaky }}</strong>
         </div>
         <div class="mini-stat">
           <span>平均分</span>
@@ -709,7 +786,12 @@ function eventTone(event: RunEvent): Tone {
     </div>
 
     <div class="panel">
-      <h2 class="panel-title">任务结果</h2>
+      <div class="event-head">
+        <h2 class="panel-title">任务结果</h2>
+        <button v-if="!stickToResults" type="button" class="results-jump" @click="scrollResultsToBottom()">
+          回到最新<template v-if="unseenResults"> · {{ unseenResults }} 行</template>
+        </button>
+      </div>
       <div v-if="attributionFilters.length > 1" class="attribution-filter">
         <button
           v-for="item in attributionFilters"
@@ -724,16 +806,35 @@ function eventTone(event: RunEvent): Tone {
         </button>
       </div>
       <div class="table-wrap">
-        <VaDataTable class="ease-table results-table" :items="filteredRows" :columns="resultColumns" hoverable>
+        <VaDataTable
+          ref="resultsTableRef"
+          class="ease-table results-table"
+          :items="filteredRows"
+          :columns="resultColumns"
+          hoverable
+          sticky-header
+        >
           <template #cell(id)="{ rowData }">
             <span class="mono">{{ rowData.id }}</span>
           </template>
           <template #cell(status)="{ rowData }">
-            <StatusChip v-if="rowData.state === 'running'" label="进行中" tone="warning" />
-            <StatusChip v-else-if="rowData.skipped" label="跳过" tone="info" />
-            <StatusChip v-else-if="rowData.passed" label="通过" tone="success" />
-            <StatusChip v-else label="失败" tone="danger" />
-            <StatusChip v-if="rowData.vetoed" label="风险否决" tone="danger" class="veto-chip" />
+            <div class="status-chips">
+              <StatusChip v-if="rowData.state === 'running'" label="进行中" tone="warning" />
+              <StatusChip v-else-if="rowData.skipped" label="跳过" tone="info" />
+              <StatusChip v-else-if="rowData.passed" label="通过" tone="success" />
+              <StatusChip v-else label="失败" tone="danger" />
+              <StatusChip v-if="rowData.vetoed" label="风险否决" tone="danger" />
+              <StatusChip
+                v-if="rowData.flaky"
+                :label="`不稳定 · ${rowData.trialText}`"
+                tone="warning"
+              />
+              <StatusChip
+                v-else-if="rowData.trialText"
+                :label="rowData.trialText"
+                tone="info"
+              />
+            </div>
           </template>
           <template #cell(score)="{ rowData }">
             {{ rowData.state === "running" ? "—" : Number(rowData.score ?? 0).toFixed(2) }}
@@ -782,8 +883,23 @@ function eventTone(event: RunEvent): Tone {
 
 <style scoped>
 .run-meta {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
   margin-top: 8px;
+}
+
+.run-meta__id {
+  font-size: 12px;
+  color: var(--ease-muted);
   word-break: break-all;
+}
+
+.run-meta__chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 .run-error {
@@ -921,6 +1037,10 @@ function eventTone(event: RunEvent): Tone {
 
 .tone-danger {
   color: var(--ease-danger-ink);
+}
+
+.tone-warning {
+  color: var(--ease-warning-ink);
 }
 
 .tone-muted {
@@ -1112,8 +1232,40 @@ function eventTone(event: RunEvent): Tone {
   opacity: 0.7;
 }
 
-.veto-chip {
-  margin-left: 4px;
+.status-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+}
+
+.results-table {
+  max-height: 480px;
+}
+
+/* Light-surface variant of .event-jump for the results panel. */
+.results-jump {
+  flex: none;
+  padding: 6px 12px;
+  border: 1px solid var(--ease-line);
+  border-radius: 999px;
+  background: var(--ease-surface);
+  color: var(--ease-ink);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
+  cursor: pointer;
+  transition: background-color 0.12s ease, border-color 0.12s ease;
+}
+
+.results-jump:hover {
+  border-color: var(--ease-ink);
+}
+
+.results-jump:focus-visible {
+  outline: 2px solid var(--ease-accent);
+  outline-offset: 2px;
 }
 
 @media (max-width: 559px) {

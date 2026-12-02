@@ -12,6 +12,7 @@ from evolva.connectors.http_json import JsonHttpTarget
 from evolva.connectors.http_json import _first_path
 from evolva.connectors.http_openai import TargetRequestError
 from evolva.connectors.process_http import ProcessHttpTarget
+from evolva.eval.harness import EvalHarness
 from evolva.project.manifest import ProjectSpec, TargetSpec
 from evolva.project.verifier import PromptOverlayTarget, verify_candidate
 
@@ -119,6 +120,25 @@ def test_session_reuse_mode_injects_captured_id(base_url):
 
     assert target.run(_request("one")).answer == "echo::one"
     assert target.run(_request("two")).answer == "echo:sess-1:two"
+
+
+def test_session_task_mode_scopes_reuse_to_one_task(base_url):
+    spec = {
+        "path": "/chat",
+        "request": {"sessionId": "${session_id}", "message": "${prompt}"},
+        "response": {"answer": "$.data.answer", "session_id": "$.data.sessionId"},
+        "session": "task",
+    }
+    target = JsonHttpTarget(base_url, spec=spec)
+
+    def run(task_id: str, prompt: str) -> str:
+        return target.run(RunRequest(task_id=task_id, messages=[{"role": "user", "content": prompt}])).answer
+
+    assert run("t1", "one") == "echo::one"
+    assert run("t1", "two") == "echo:sess-1:two"
+    # A different task must not inherit the previous conversation.
+    assert run("t2", "three") == "echo::three"
+    assert run("t2", "four") == "echo:sess-1:four"
 
 
 def test_request_template_can_use_task_fields(base_url):
@@ -244,6 +264,81 @@ def test_sse_stream_collects_answer_tools_and_usage(base_url):
     assert target._session_id == "sess-sse"
 
 
+def test_invoked_tools_from_sse_tool_calls_feed_assertions(base_url, temp_config):
+    target = JsonHttpTarget(
+        base_url,
+        spec={
+            "path": "/sse",
+            "request": {"message": "${prompt}"},
+            "stream": {"format": "sse"},
+        },
+    )
+    harness = EvalHarness(temp_config, target=target)
+
+    passed = harness.run_task({"id": "p", "input": "hi", "expected_tools": ["search"]})
+    failed = harness.run_task({"id": "f", "input": "hi", "expected_tools": ["form_create"]})
+    forbidden = harness.run_task({"id": "n", "input": "hi", "forbidden_tools": ["search"]})
+
+    assert passed.metrics["invoked_tools"] == ["search"]
+    assert passed.metrics["invoked_tools_available"] is True
+    assert passed.passed
+    assert not failed.passed
+    assert not forbidden.passed
+
+
+def test_tool_sequence_assertion_works_for_external_target(base_url, temp_config):
+    target = JsonHttpTarget(
+        base_url,
+        spec={
+            "path": "/sse",
+            "request": {"message": "${prompt}"},
+            "stream": {"format": "sse"},
+        },
+    )
+    harness = EvalHarness(temp_config, target=target)
+
+    ok = harness.run_task({"id": "seq", "input": "hi", "expected_tool_sequence": ["search"]})
+    bad = harness.run_task({"id": "seq-bad", "input": "hi", "expected_tool_sequence": ["search", "form_create"]})
+
+    assert ok.passed
+    assert not bad.passed
+
+
+def test_tool_assertions_skip_when_json_response_has_no_tool_mapping(base_url, temp_config):
+    target = JsonHttpTarget(
+        base_url,
+        spec={
+            "path": "/task",
+            "request": {"scenario": "${task.scenario}", "message": "${prompt}"},
+            "response": {"answer": "answer"},
+        },
+    )
+    harness = EvalHarness(temp_config, target=target)
+
+    result = harness.run_task({"id": "skip", "input": "hi", "expected_tools": ["search"]})
+
+    assert result.metrics["invoked_tools_available"] is False
+    assert result.skipped
+    assert "does not expose invoked tools" in result.skip_reason
+
+
+def test_http_json_reports_real_prompt_chars(base_url, temp_config):
+    target = JsonHttpTarget(
+        base_url,
+        spec={
+            "path": "/task",
+            "request": {"message": "${prompt}"},
+            "response": {"answer": "answer"},
+        },
+    )
+    harness = EvalHarness(temp_config, target=target)
+
+    result = harness.run_task({"id": "chars", "input": "hi", "max_prompt_chars": 400})
+
+    assert result.metrics["prompt_chars"] > 0
+    assert result.passed
+
+
 def test_first_path_supports_dotted_pointer_and_index():
     data = {"data": {"items": [{"answer": "ok"}], "a.b": 1}}
 
@@ -348,7 +443,10 @@ def test_verify_candidate_shadows_http_json_targets(tmp_path: Path, base_url):
         target_name="live",
     )
 
-    assert result["status"] == "verified", result
+    # No holdout tasks in a one-task set: the improvement is reported as weak.
+    assert result["status"] == "weak", result
+    assert result["ok"] is False
+    assert result["holdout_missing"] is True
     assert result["before_avg"] == 0.0
     assert result["after_avg"] == 1.0
     assert result["tasks"][0]["after_passed"] is True

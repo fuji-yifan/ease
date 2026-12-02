@@ -142,6 +142,11 @@ class ChangeEvalWorker:
 
         result = {**result, "finished_at": _now()}
         self.store.set_change_verification(change_id, result)
+        if str(result.get("verdict") or "") == "rejected":
+            self.store.mark_experience_stale(
+                source_candidate_id=str(change["candidate_id"]),
+                project_id=str(change["project_id"]),
+            )
         self.store.add_event(
             str(change["run_id"]),
             "change_evaluated",

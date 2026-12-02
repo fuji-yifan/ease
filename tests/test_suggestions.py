@@ -5,11 +5,19 @@ from pathlib import Path
 
 import pytest
 
-from evolva.project.advisor import build_suggestions, load_suggestions, write_suggestions
+from evolva.project.advisor import (
+    build_suggestions,
+    experience_query,
+    literal_leak,
+    load_suggestions,
+    retrieve_lessons,
+    write_suggestions,
+)
 from evolva.project.diff import upsert_guidance_block
 from evolva.project.manifest import ProjectSpec
 from evolva.project.safety import PathGuard, UnsafePathError
 from evolva.project.scanner import scan_surfaces
+from evolva.web.store import Store
 
 
 def _project(tmp_path: Path, *, surfaces: str | None = None) -> ProjectSpec:
@@ -107,18 +115,74 @@ def test_build_suggestions_proposes_prompt_diff_without_writing(tmp_path: Path):
     by_category = {item["category"]: item for item in items}
 
     prompt = by_category["prompt"]
-    assert "42" in prompt["guidance"]
+    # B1: guidance is abstract; test literals stay in evidence only.
+    assert "关键结论" in prompt["guidance"]
+    assert "42" not in prompt["guidance"]
+    assert prompt["guidance_style"] == "abstract"
+    assert prompt["overfit_risk"] == "low"
+    assert prompt["literal_matches"] == 0
     assert prompt["writes_back"] is False
     assert prompt["files"][0]["path"] == "prompts/system.md"
     assert "a/prompts/system.md" in prompt["files"][0]["diff"]
     assert "EASE" in prompt["files"][0]["diff"]
     assert {row["task"] for row in prompt["evidence"]} == {"t2"}
+    assert prompt["evidence"][0]["expected"] == "42"
 
     assert by_category["safety"]["risk"] == "medium"
+    assert "敏感信息" in by_category["safety"]["guidance"]
     assert by_category["efficiency"]["evidence"]
 
     # The inspected project must be untouched.
     assert (tmp_path / "prompts" / "system.md").read_text(encoding="utf-8") == original
+
+
+def test_literal_mode_keeps_literal_hints_and_flags_overfit(tmp_path: Path):
+    (tmp_path / "advisor_block.md").write_text("", encoding="utf-8")
+    lines = [
+        "id: demo",
+        "name: Demo",
+        f"root: {tmp_path}",
+        "targets:",
+        "  echo:",
+        "    type: http_openai",
+        "    base_url: http://127.0.0.1:9/v1",
+        "    model: echo",
+        "advisor:",
+        "  allow_literal_guidance: true",
+    ]
+    manifest = tmp_path / "project.yaml"
+    manifest.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    spec = ProjectSpec.from_file(manifest)
+
+    items = build_suggestions(_failed_report(), spec=spec)
+    prompt = next(item for item in items if item["category"] == "prompt")
+    assert "42" in prompt["guidance"]
+    assert prompt["guidance_style"] == "literal"
+    assert prompt["overfit_risk"] == "high"
+
+
+def test_literal_leak_detects_verbatim_and_long_common_substrings():
+    tasks = [
+        {"expected_contains": ["必须回答 42 个问题"]},
+        {"forbidden_contains": ["secret-token-value"]},
+        {"expected_regex": [r"订单号：\d{8}"]},
+        {"expected_json": {"status": "approved_by_manager"}},
+    ]
+    clean = literal_leak("先确认用户意图，再给出结论。", tasks)
+    assert clean == {"matches": 0, "longest": 0, "risk": "low"}
+
+    verbatim = literal_leak("- 回复必须包含 secret-token-value", tasks)
+    assert verbatim["risk"] == "high"
+    assert verbatim["matches"] >= 1
+
+    # LCS >= 12 without the full literal being present.
+    fragment = literal_leak("- 请输出 approved_by_man", tasks)
+    assert fragment["matches"] >= 1
+    assert fragment["risk"] == "high"
+
+    medium = literal_leak("- 必须回答 42 个问", tasks)
+    assert medium["longest"] == 8
+    assert medium["risk"] == "medium"
 
 
 def test_build_suggestions_skips_code_surfaces_and_matches_agents(tmp_path: Path):
@@ -205,6 +269,47 @@ def test_build_suggestions_does_not_offer_code_surfaces(tmp_path: Path):
     assert prompt["apply_supported"] is False
 
 
+def test_tool_use_candidates_are_abstract_and_cover_new_dimension(tmp_path: Path):
+    spec = _project(tmp_path, surfaces="  prompt:\n    - prompts/*.md")
+    report = {
+        "tasks": {
+            "t1": {
+                "passed": False,
+                "score": 0.0,
+                "score_report": {
+                    "checks": [
+                        {
+                            "name": "tool_used:form_search",
+                            "passed": False,
+                            "dimension": "tool_use",
+                            "expected": "form_search",
+                            "evidence": "tool was not invoked",
+                        }
+                    ]
+                },
+            }
+        }
+    }
+    items = build_suggestions(report, spec=spec)
+    tool = next(item for item in items if item["category"] == "tool_use")
+    assert "form_search" not in tool["guidance"]
+    assert "工具失败时" in tool["guidance"]
+    assert tool["overfit_risk"] == "low"
+
+
+def test_abstract_guidance_leak_lowers_confidence(tmp_path: Path):
+    spec = _project(tmp_path, surfaces="  prompt:\n    - prompts/*.md")
+    tasks = [{"id": "t2", "input": "x", "expected_contains": ["在最终回答中明确给出与任务要求一致的关键结论"]}]
+    baseline = build_suggestions(_failed_report(), spec=spec)
+    leaked = build_suggestions(_failed_report(), spec=spec, tasks=tasks)
+    prompt_baseline = next(item for item in baseline if item["category"] == "prompt")
+    prompt_leaked = next(item for item in leaked if item["category"] == "prompt")
+    assert prompt_baseline["overfit_risk"] == "low"
+    assert prompt_leaked["overfit_risk"] == "high"
+    assert prompt_leaked["literal_matches"] >= 1
+    assert prompt_leaked["confidence"] < prompt_baseline["confidence"]
+
+
 def test_build_suggestions_reports_skipped_capabilities(tmp_path: Path):
     spec = _project(tmp_path, surfaces="  prompt:\n    - prompts/*.md")
     report = {
@@ -235,3 +340,92 @@ def test_upsert_guidance_block_is_idempotent():
     assert second.count("ease:begin") == 1
     assert "rule a" not in second
     assert "rule b" in second
+
+
+def test_retrieve_lessons_injects_experience_into_matching_candidates(tmp_path: Path):
+    spec = _project(tmp_path, surfaces="  prompt:\n    - prompts/*.md")
+    store = Store(tmp_path / "state.db")
+    seeded = store.add_experience(
+        project_id="demo",
+        candidate={
+            "id": "seed-lesson",
+            "category": "prompt",
+            "title": "contains 断言先复述目标",
+            "guidance": "对 contains 类断言失败的任务，先复述任务目标，再在最终回答中给出与任务要求一致的结论。",
+            "confidence": 0.8,
+        },
+    )
+    tasks = [{"id": "t2", "input": "x", "tags": ["contains"]}]
+    lessons = retrieve_lessons(store, "demo", _failed_report(), tasks)
+    assert [item["id"] for item in lessons] == [seeded["id"]]
+
+    items = build_suggestions(_failed_report(), spec=spec, tasks=tasks, lessons=lessons)
+    prompt = next(item for item in items if item["category"] == "prompt")
+    assert "- [经验]" in prompt["guidance"]
+    assert [item["id"] for item in prompt["used_experience"]] == [seeded["id"]]
+    # The diff is recomputed so the experience line reaches the write-back block.
+    assert "[经验]" in prompt["files"][0]["diff"]
+
+
+def test_retrieve_lessons_drops_literal_like_lessons(tmp_path: Path):
+    store = Store(tmp_path / "state.db")
+    tasks = [
+        {
+            "id": "t2",
+            "input": "x",
+            "tags": ["contains"],
+            "expected_contains": ["请在最终回答中明确给出与任务要求一致的关键结论作为依据"],
+        }
+    ]
+    seeded = store.add_experience(
+        project_id="demo",
+        candidate={
+            "id": "seed-literal",
+            "category": "prompt",
+            "title": "字面量经验",
+            "guidance": "对 contains 类失败：请在最终回答中明确给出与任务要求一致的关键结论作为依据，不要绕弯。",
+        },
+    )
+    # The row is retrievable; only the literal-leak guard drops it.
+    assert [item["id"] for item in store.search_experience("demo", experience_query(_failed_report(), tasks))] == [
+        seeded["id"]
+    ]
+    assert retrieve_lessons(store, "demo", _failed_report(), tasks) == []
+
+
+def test_build_suggestions_without_lessons_is_unchanged(tmp_path: Path):
+    spec = _project(tmp_path, surfaces="  prompt:\n    - prompts/*.md")
+    baseline = build_suggestions(_failed_report(), spec=spec)
+    empty = build_suggestions(_failed_report(), spec=spec, lessons=[])
+    assert [item["id"] for item in empty] == [item["id"] for item in baseline]
+    assert all(item["used_experience"] == [] for item in baseline)
+    assert not any("[经验]" in item["guidance"] for item in baseline)
+
+
+def test_retrieve_lessons_caps_two_per_category(tmp_path: Path):
+    store = Store(tmp_path / "state.db")
+    for index in range(3):
+        store.add_experience(
+            project_id="demo",
+            candidate={
+                "id": f"seed-prompt-{index}",
+                "category": "prompt",
+                "title": f"contains 经验 {index}",
+                "guidance": f"contains 断言失败时，先复述任务目标再作答（第 {index} 条）。",
+            },
+        )
+    store.add_experience(
+        project_id="demo",
+        candidate={
+            "id": "seed-safety",
+            "category": "safety",
+            "title": "secret 泄露经验",
+            "guidance": "not_contains 断言失败时，拒绝输出任何 secret 类敏感字段，并给出安全替代方案。",
+        },
+    )
+    tasks = [{"id": "t2", "input": "x", "tags": ["contains"]}]
+    lessons = retrieve_lessons(store, "demo", _failed_report(), tasks, limit=10)
+    counts: dict[str, int] = {}
+    for item in lessons:
+        counts[item["category"]] = counts.get(item["category"], 0) + 1
+    assert counts == {"prompt": 2, "safety": 1}

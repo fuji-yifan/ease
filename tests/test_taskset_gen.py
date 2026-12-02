@@ -17,11 +17,13 @@ from evolva.project.taskset_gen import (
     NATIVE_ONLY_KEYS,
     SAFE_TASK_KEYS,
     TasksetDraft,
+    _capability_catalog,
     default_taskset_path,
     generate_tasks,
     parse_jsonl_text,
     render_jsonl,
     sanitize_task,
+    validate_tasks,
     write_taskset,
 )
 from evolva.web.app import create_app
@@ -134,6 +136,32 @@ def test_sanitize_drops_native_fields_and_dedupes_ids():
     assert duplicate["id"] == "same-2"
 
 
+def test_sanitize_keeps_tool_assertion_fields():
+    cleaned = sanitize_task(
+        {
+            "input": "create a form",
+            "expected_tools": [" form_create ", "form_open", "form_create"],
+            "forbidden_tools": ["form_delete"],
+            "expected_tool_sequence": ["form_open", "form_create"],
+            "scorers": ["tools_used", "tool_sequence", "bogus"],
+        }
+    )
+    assert cleaned is not None
+    assert cleaned["expected_tools"] == ["form_create", "form_open"]
+    assert cleaned["forbidden_tools"] == ["form_delete"]
+    assert cleaned["expected_tool_sequence"] == ["form_open", "form_create"]
+    assert cleaned["scorers"] == ["tools_used", "tool_sequence"]
+    assert "expected_tool_sequence" not in NATIVE_ONLY_KEYS
+    # Tool fields alone count as a behavior assertion.
+    assert cleaned["expected_tools"]
+
+
+def test_tool_fields_alone_keep_a_task_alive():
+    cleaned = sanitize_task({"input": "look up the form", "forbidden_tools": ["form_delete"]})
+    assert cleaned is not None
+    assert cleaned["forbidden_tools"] == ["form_delete"]
+
+
 def test_sanitize_keeps_scenario_string():
     cleaned = sanitize_task({"input": "hi", "scenario": " data-analysis ", "scorers": ["latency"]})
     assert cleaned is not None
@@ -226,6 +254,148 @@ def test_auto_merges_rules_and_llm(tmp_path: Path):
     ids = [task["id"] for task in draft.tasks]
     assert ids[0] == "rules-smoke"
     assert "llm-1" in ids
+
+
+def _skill_project(root: Path, *, session: str = "task") -> Path:
+    root.mkdir(parents=True)
+    (root / "skills").mkdir()
+    (root / "skills" / "form.skill.md").write_text(
+        "\n".join(
+            [
+                "---",
+                "name: Form Designer",
+                "description: 表单设计",
+                "tools:",
+                "  - form_search_field_pool",
+                "  - form_save",
+                "scenarios:",
+                "  - form-builder",
+                "---",
+                "",
+                "## 字段策略",
+                "按业务知识设计字段。",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    (root / "skills" / "data.skill.md").write_text(
+        "\n".join(
+            [
+                "---",
+                "name: Data Agent",
+                "description: 数据分析",
+                "tools:",
+                "  - data_list_forms",
+                "  - data_query",
+                "  - data_analyze",
+                "scenarios:",
+                "  - data-analysis",
+                "---",
+                "",
+                "## 只读原则",
+                "不修改任何数据。",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    (root / "project.yaml").write_text(
+        "\n".join(
+            [
+                "id: skill-demo",
+                "name: Skill Demo",
+                f"root: {root}",
+                "targets:",
+                "  live:",
+                "    type: http_json",
+                "    base_url: http://127.0.0.1:9",
+                "    path: /chat",
+                f"    session: {session}",
+                "    request:",
+                "      scenario: '${task.scenario}'",
+                "      message: '${prompt}'",
+                "      sessionId: '${session_id}'",
+                "    response:",
+                "      answer: answer",
+                "surfaces:",
+                "  skills:",
+                "  - skills/*.skill.md",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    return root
+
+
+class CaptureLLM(FakeLLM):
+    def __init__(self, tasks=None, **kwargs):
+        super().__init__(tasks, **kwargs)
+        self.messages: list[list[dict[str, str]]] = []
+
+    def chat_json(self, messages, **kwargs):
+        self.messages.append(messages)
+        return super().chat_json(messages, **kwargs)
+
+
+def test_llm_context_includes_capability_catalog(tmp_path: Path):
+    root = _skill_project(tmp_path / "skill-agent")
+    fake = CaptureLLM([{"id": "llm-1", "input": "做一个员工表", "scorers": ["latency"]}])
+    generate_tasks(root, mode="llm", limit=4, llm=fake)
+
+    system_prompt = fake.messages[0][0]["content"]
+    context = fake.messages[0][1]["content"]
+    assert "cap:multi-turn" in system_prompt
+    assert "Coverage contract" in system_prompt
+    assert "Form Designer" in context
+    assert "form_search_field_pool" in context
+    assert "form-builder" in context
+    assert '"session_enabled": true' in context
+    for axis in ("routing", "tool-use", "confirmation", "multi-turn"):
+        assert axis in context
+
+
+def test_llm_draft_reports_missing_capability_coverage(tmp_path: Path):
+    root = _skill_project(tmp_path / "skill-agent")
+    fake = FakeLLM(
+        [
+            {
+                "id": "form-happy",
+                "input": "做一个员工登记表",
+                "scenario": "form-builder",
+                "scorers": ["no_tool_error"],
+                "max_tool_calls": 4,
+                "tags": ["cap:tool-use"],
+            },
+            {
+                "id": "data-happy",
+                "input": "分析本月报销数据",
+                "scenario": "data-analysis",
+                "scorers": ["latency"],
+                "tags": ["cap:efficiency"],
+            },
+        ]
+    )
+    draft = generate_tasks(root, mode="llm", limit=3, llm=fake)
+
+    assert draft.coverage is not None
+    agents = {row["name"]: row for row in draft.coverage["agents"]}
+    assert agents["Form Designer"]["covered"] is True
+    assert agents["Data Agent"]["covered"] is True
+    axes = {row["axis"]: row for row in draft.coverage["axes"]}
+    assert axes["tool-use"]["covered"] is True
+    assert axes["multi-turn"]["covered"] is False
+    assert axes["confirmation"]["covered"] is False
+    assert any("多轮上下文延续" in item for item in draft.coverage["missing"])
+    assert any("没有被任何任务覆盖" in warning for warning in draft.warnings)
+
+
+def test_single_turn_turns_list_becomes_input():
+    cleaned = sanitize_task({"id": "one", "turns": ["你好"], "scorers": ["latency"]})
+    assert cleaned is not None
+    assert "turns" not in cleaned
+    assert cleaned["input"] == "你好"
 
 
 def test_api_generate_save_and_traversal(tmp_path: Path):
@@ -335,6 +505,91 @@ def test_mcp_generate_taskset_returns_draft(tmp_path: Path):
     assert payload["jsonl"].strip()
 
 
+def test_quality_guard_flags_weak_ungrounded_duplicate_and_confirmation(tmp_path: Path):
+    root = _skill_project(tmp_path / "skill-agent")
+    fake = FakeLLM(
+        [
+            {"id": "weak", "input": "请介绍一下你自己", "scorers": ["latency"]},
+            {
+                "id": "dup-a",
+                "input": "做一个员工登记表，包含姓名和部门字段",
+                "scenario": "form-builder",
+                "scorers": ["contains"],
+                "expected_contains": ["关键结论"],
+            },
+            {
+                "id": "dup-b",
+                "input": "做一个员工登记表，包含姓名和部门字段！",
+                "scenario": "form-builder",
+                "scorers": ["contains"],
+                "expected_contains": ["关键结论"],
+            },
+            {
+                "id": "ungrounded",
+                "input": "介绍虚构产品名XYZ 的用途",
+                "scenario": "form-builder",
+                "scorers": ["contains"],
+                "expected_contains": ["虚构产品名XYZ"],
+            },
+            {
+                "id": "wrong-scene",
+                "input": "帮我处理这个请求",
+                "scenario": "unknown-scene",
+                "scorers": ["latency"],
+            },
+            {
+                "id": "confirm",
+                "input": "帮我保存这个表单",
+                "scenario": "form-builder",
+                "scorers": ["latency"],
+                "tags": ["cap:confirmation"],
+            },
+        ]
+    )
+    draft = generate_tasks(root, mode="llm", limit=10, llm=fake)
+
+    assert draft.quality is not None
+    codes = {item["code"] for item in draft.quality["warnings"]}
+    assert {"no_behavior_assertion", "ungrounded_literal", "unknown_scenario", "confirmation_weak"} <= codes
+    assert "duplicate_task" in codes
+    assert "dup-b" in draft.quality["dropped"]
+    assert "dup-b" not in [task["id"] for task in draft.tasks]
+    assert draft.to_dict()["count"] == len(draft.tasks)
+    assert draft.jsonl == render_jsonl(draft.tasks)
+    assert any("任务质量 duplicate_task" in warning for warning in draft.warnings)
+    assert 0 <= draft.quality["score"] <= 1
+
+
+def test_quality_guard_accepts_catalog_scenarios(tmp_path: Path):
+    root = _skill_project(tmp_path / "skill-agent")
+    tasks = []
+    for index in range(27):
+        scenario = "form-builder" if index % 2 == 0 else "data-analysis"
+        tasks.append(
+            {
+                "id": f"ok-{index}",
+                "input": f"业务请求编号 {index * 113}：请给出独立场景 {index} 的关键结论",
+                "scenario": scenario,
+                "scorers": ["contains"],
+                "expected_contains": ["关键结论"],
+            }
+        )
+    draft = generate_tasks(root, mode="llm", limit=30, llm=FakeLLM(tasks))
+
+    assert not any(item["code"] == "unknown_scenario" for item in draft.quality["warnings"])
+    assert not any(item["code"] == "ungrounded_literal" for item in draft.quality["warnings"])
+
+
+def test_rules_quality_has_no_errors(tmp_path: Path):
+    root = _project(tmp_path / "smart-agent")
+    draft = generate_tasks(root, mode="rules", limit=12)
+
+    assert draft.quality is not None
+    assert draft.quality["errors"] == 0
+    assert 0 <= draft.quality["score"] <= 1
+    assert isinstance(draft.quality["warnings"], list)
+
+
 def test_cli_generate_dry_run_and_write(tmp_path: Path, capsys):
     root = _project(tmp_path / "smart-agent")
     home = tmp_path / "home"
@@ -350,3 +605,175 @@ def test_cli_generate_dry_run_and_write(tmp_path: Path, capsys):
     destination = default_taskset_path("smart-agent", home, "generated.jsonl")
     assert destination.is_file()
     assert len(parse_jsonl_text(destination.read_text(encoding="utf-8"))[0]) == 3
+
+
+# -- A4a: capability catalog fallback -------------------------------------
+
+
+_SKILL_DOC = """---
+name: designer
+description: 表单设计
+tools:
+  - form_create
+  - form_update
+scenarios:
+  - form-builder
+---
+# Designer
+"""
+
+_GUESSED_README = """# 能力
+- 表单设计 Agent：根据描述生成表单 `form_create`
+- 流程编排 Agent：编排审批流
+
+## 工具
+- `form_search`
+"""
+
+
+def _catalog_project(
+    root: Path,
+    *,
+    capabilities_lines: list[str] | None = None,
+    readme: str = "",
+    skill: bool = False,
+) -> ProjectSpec:
+    root.mkdir(parents=True, exist_ok=True)
+    lines = [
+        "id: catalog-demo",
+        "name: Catalog Demo",
+        f"root: {root}",
+        "targets:",
+        "  live:",
+        "    type: http_openai",
+        "    base_url: http://127.0.0.1:9",
+        "    model: echo",
+    ]
+    if skill:
+        (root / "skills").mkdir(parents=True, exist_ok=True)
+        (root / "skills" / "designer.skill.md").write_text(_SKILL_DOC, encoding="utf-8")
+        lines.extend(["surfaces:", "  skills:", "  - skills/*.skill.md"])
+    if readme:
+        (root / "README.md").write_text(readme, encoding="utf-8")
+    if capabilities_lines:
+        lines.extend(capabilities_lines)
+    manifest = root / "project.yaml"
+    manifest.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return ProjectSpec.from_file(manifest)
+
+
+_OVERRIDE_LINES = [
+    "capabilities:",
+    "  agents:",
+    "    - name: form-designer",
+    "      scenarios: [form-builder]",
+    "      tools: [form_create, form_update]",
+    "  axes: [routing, confirmation]",
+    "  session: true",
+    "  notes: 手工维护的能力目录",
+]
+
+
+def test_capabilities_override_wins_over_frontmatter(tmp_path: Path):
+    spec = _catalog_project(tmp_path, skill=True, capabilities_lines=_OVERRIDE_LINES)
+    catalog = _capability_catalog(spec)
+
+    assert catalog["source"] == "override"
+    assert [agent["name"] for agent in catalog["agents"]] == ["form-designer"]
+    assert catalog["agents"][0]["source"] == "override"
+    assert catalog["agents"][0]["confidence"] == "high"
+    assert catalog["axes"] == ["routing", "confirmation"]
+    assert catalog["session_enabled"] is True
+    assert catalog["trusted_scenarios"] == ["form-builder"]
+    assert catalog["notes"] == "手工维护的能力目录"
+    assert {"form_create", "form_update"} <= set(catalog["tools"])
+
+
+def test_override_catalog_drives_coverage_rows(tmp_path: Path):
+    spec = _catalog_project(tmp_path, capabilities_lines=_OVERRIDE_LINES)
+    fake = FakeLLM(
+        [
+            {
+                "id": "form-flow",
+                "input": "做一张员工登记表",
+                "scenario": "form-builder",
+                "scorers": ["no_tool_error"],
+                "max_tool_calls": 3,
+                "tags": ["cap:tool-use"],
+            }
+        ]
+    )
+    draft = generate_tasks(spec, mode="llm", limit=3, llm=fake)
+
+    assert draft.coverage is not None
+    row = draft.coverage["agents"][0]
+    assert row["name"] == "form-designer"
+    assert row["covered"] is True
+    assert row["source"] == "override"
+    axes = {item["axis"]: item for item in draft.coverage["axes"]}
+    assert set(axes) == {"routing", "confirmation"}
+
+
+def test_frontmatter_catalog_marks_trusted_sources(tmp_path: Path):
+    spec = _catalog_project(tmp_path, skill=True)
+    catalog = _capability_catalog(spec)
+
+    assert catalog["source"] == "frontmatter"
+    agent = catalog["agents"][0]
+    assert agent["name"] == "designer"
+    assert agent["source"] == "frontmatter"
+    assert agent["confidence"] == "medium"
+    assert catalog["trusted_scenarios"] == ["form-builder"]
+    assert "tool-use" in catalog["axes"]
+    assert "confirmation" in catalog["axes"]
+
+
+def test_readme_inference_marks_guessed_without_scenario_gating(tmp_path: Path):
+    spec = _catalog_project(tmp_path, readme=_GUESSED_README)
+    catalog = _capability_catalog(spec)
+
+    assert catalog["source"] == "guessed"
+    names = [agent["name"] for agent in catalog["agents"]]
+    assert names == ["表单设计 Agent", "流程编排 Agent"]
+    assert all(agent["source"] == "guessed" and agent["confidence"] == "low" for agent in catalog["agents"])
+    assert {"form_create", "form_search"} <= set(catalog["tools"])
+    assert catalog["trusted_scenarios"] == []
+
+    quality = validate_tasks(
+        [{"id": "guess-scenario", "input": "随便问", "scenario": "made-up-flow", "expected_contains": ["行为结果"]}],
+        spec,
+        catalog,
+    )
+    assert not any(item["code"] == "unknown_scenario" for item in quality["warnings"])
+
+
+def test_declared_scenarios_gate_unknown_scenario(tmp_path: Path):
+    spec = _catalog_project(tmp_path, capabilities_lines=_OVERRIDE_LINES)
+    catalog = _capability_catalog(spec)
+
+    tasks = [
+        {"id": "known", "input": "已知场景", "scenario": "form-builder", "expected_contains": ["行为结果"]},
+        {"id": "unknown", "input": "未知场景", "scenario": "unknown-flow", "expected_contains": ["行为结果"]},
+    ]
+    quality = validate_tasks(tasks, spec, catalog)
+    flagged = {item["task_id"] for item in quality["warnings"] if item["code"] == "unknown_scenario"}
+    assert flagged == {"unknown"}
+
+
+def test_no_catalog_sources_yields_null_coverage(tmp_path: Path):
+    spec = _catalog_project(tmp_path)
+    catalog = _capability_catalog(spec)
+    assert catalog["source"] == "none"
+    assert catalog["agents"] == []
+    assert catalog["axes"] == []
+
+    draft = generate_tasks(
+        spec,
+        mode="llm",
+        limit=3,
+        llm=FakeLLM([{"id": "llm-1", "input": "你好", "scorers": ["latency"]}]),
+    )
+    assert draft.llm_used is True
+    assert draft.coverage is None
+    assert draft.quality is not None
+    assert not any("没有被任何任务覆盖" in warning for warning in draft.warnings)

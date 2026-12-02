@@ -11,7 +11,7 @@ from evolva.connectors.base import Capabilities, Capability, RunRequest, TargetA
 class EvolvaTargetAdapter(TargetAdapter):
     """Adapter for the built-in Evolva agent.
 
-    Keeps the upstream agent as the reference implementation so native eval
+    Keeps the Evolva agent as the reference implementation so native eval
     behaviour stays byte-for-byte compatible with previous releases.
     """
 

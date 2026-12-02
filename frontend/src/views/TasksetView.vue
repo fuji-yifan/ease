@@ -471,7 +471,10 @@ async function generate() {
     draft.value = await generateTaskset(genProject.value, { mode: genMode.value, limit: genLimit.value });
     const suggested = draft.value.suggested_path.split(/[\\/]/).pop();
     if (suggested) genName.value = suggested;
-    if (draft.value.warnings.length) toast.warning(draft.value.warnings.join("；"));
+    const qualityCount = draft.value.quality?.warnings.length ?? 0;
+    const baseWarnings = draft.value.warnings.filter((warning) => !warning.startsWith("任务质量"));
+    if (baseWarnings.length) toast.warning(baseWarnings.join("；"));
+    else if (qualityCount) toast.warning(`任务质量守卫发现 ${qualityCount} 条提示，详见草稿。`);
   } catch (error) {
     draft.value = null;
     toast.error(errorMessage(error));
@@ -660,6 +663,40 @@ function inputPreview(task: Record<string, unknown>): string {
   if (Array.isArray(task.turns)) return task.turns.map((item) => String(item)).join(" → ");
   return String(task.input ?? "");
 }
+
+const QUALITY_CODE_LABELS: Record<string, string> = {
+  unknown_scenario: "未知场景",
+  ungrounded_literal: "无出处字面量",
+  no_behavior_assertion: "缺少行为断言",
+  efficiency_only: "仅效率断言",
+  duplicate_task: "近重复（已丢弃）",
+  confirmation_weak: "确认任务偏弱",
+  multi_turn_no_dependency: "多轮无衔接",
+  boundary_weak: "边界任务偏弱",
+  empty_after_clean: "清洗后为空",
+};
+
+const qualityCodes = computed(() => {
+  const warnings = draft.value?.quality?.warnings ?? [];
+  const groups = new Map<string, { code: string; label: string; count: number; detail: string }>();
+  for (const item of warnings) {
+    const group = groups.get(item.code) ?? {
+      code: item.code,
+      label: QUALITY_CODE_LABELS[item.code] ?? item.code,
+      count: 0,
+      detail: "",
+    };
+    group.count += 1;
+    group.detail += `${group.detail ? "；" : ""}${item.task_id}：${item.message}`;
+    groups.set(item.code, group);
+  }
+  return [...groups.values()];
+});
+
+const qualityScore = computed(() => {
+  const score = draft.value?.quality?.score;
+  return typeof score === "number" ? `${Math.round(score * 100)}%` : "—";
+});
 </script>
 
 <template>
@@ -1064,7 +1101,7 @@ function inputPreview(task: Record<string, unknown>): string {
       v-if="genMode !== 'rules'"
       color="warning"
       border="left"
-      title="LLM 模式会把项目的 prompt / README 片段发送到外部 API，仅在你明确同意时使用。"
+      title="LLM 模式会把项目的 prompt / 技能 / README 片段及由它们派生的能力目录（工具名、场景名、会话能力）发送到外部 API，仅在你明确同意时使用。"
       class="block-gap"
     />
 
@@ -1081,6 +1118,83 @@ function inputPreview(task: Record<string, unknown>): string {
         :title="warning"
         class="block-gap-sm"
       />
+      <section v-if="draft.quality" class="quality" aria-label="任务质量">
+        <div class="quality__head">
+          <span class="quality__title">任务质量</span>
+          <span
+            class="quality-chip"
+            :class="draft.quality.warnings.length ? 'quality-chip--warning' : 'quality-chip--ok'"
+          >
+            得分 {{ qualityScore }}
+          </span>
+          <span v-if="draft.quality.errors" class="quality-chip quality-chip--error">
+            {{ draft.quality.errors }} 个错误
+          </span>
+          <span v-if="draft.quality.dropped.length" class="quality-chip quality-chip--warning">
+            丢弃 {{ draft.quality.dropped.length }} 条（{{ draft.quality.dropped.join("、") }}）
+          </span>
+          <span class="quality__hint muted">黄底 = 建议修复，不阻断保存</span>
+        </div>
+        <div v-if="qualityCodes.length" class="quality__chips">
+          <span
+            v-for="item in qualityCodes"
+            :key="item.code"
+            class="quality-chip quality-chip--warning"
+            :title="item.detail"
+          >
+            {{ item.label }} ×{{ item.count }}
+          </span>
+        </div>
+      </section>
+      <section v-if="draft.coverage" class="coverage" aria-label="能力覆盖">
+        <div class="coverage__head">
+          <span class="coverage__title">能力覆盖</span>
+          <span class="coverage__hint muted">灰底 = 本任务集还没有覆盖</span>
+          <span v-if="draft.coverage.source === 'guessed'" class="coverage__hint muted">
+            目录来自 README 推断，建议在 project.yaml 的 capabilities 手工确认
+          </span>
+        </div>
+        <div class="coverage__chips">
+          <span
+            v-for="agent in draft.coverage.agents"
+            :key="`agent-${agent.name}`"
+            class="coverage-chip"
+            :class="{ 'coverage-chip--missing': !agent.covered }"
+            :title="
+              agent.source === 'guessed'
+                ? `${agent.name}（README 推断）未被任务覆盖时仅供参考`
+                : agent.covered
+                  ? `${agent.name}：${agent.count} 条任务`
+                  : `${agent.name} 未被任何任务覆盖`
+            "
+          >
+            {{ agent.name }}
+            <span v-if="agent.scenarios.length" class="coverage-chip__sub">{{ agent.scenarios.join(" / ") }}</span>
+            <span v-if="agent.source === 'guessed'" class="coverage-chip__tag">推断</span>
+          </span>
+          <span
+            v-for="axis in draft.coverage.axes"
+            :key="`axis-${axis.axis}`"
+            class="coverage-chip"
+            :class="{ 'coverage-chip--missing': !axis.covered }"
+            :title="axis.covered ? `${axis.label}：${axis.count} 条任务` : `${axis.label} 未被任何任务覆盖`"
+          >
+            {{ axis.label }}
+          </span>
+        </div>
+      </section>
+      <section v-else class="coverage coverage--empty" aria-label="能力覆盖">
+        <div class="coverage__head">
+          <span class="coverage__title">能力覆盖</span>
+          <span class="coverage__hint muted">
+            {{
+              draft.llm_used
+                ? "能力目录为空：补充 capabilities（或给技能文件加 frontmatter）后可生成覆盖报告"
+                : "规则模式不生成覆盖报告；LLM 生成模式按能力目录统计覆盖率"
+            }}
+          </span>
+        </div>
+      </section>
       <p class="muted">
         模式 {{ draft.mode }} · LLM {{ draft.llm_used ? "已使用" : "未使用" }} · {{ draft.count }} 条任务；可直接编辑 JSONL 再保存
       </p>
@@ -1560,6 +1674,120 @@ function inputPreview(task: Record<string, unknown>): string {
   margin-top: 16px;
   padding-top: 16px;
   border-top: 1px solid var(--ease-line);
+}
+
+.coverage {
+  margin: 12px 0;
+}
+
+.coverage__head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: baseline;
+  margin-bottom: 8px;
+}
+
+.coverage__title {
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.coverage__hint {
+  font-size: 12px;
+}
+
+.coverage__chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.coverage-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  border-radius: var(--ease-radius-pill);
+  background: var(--ease-success-soft);
+  color: var(--ease-success-ink);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.coverage-chip--missing {
+  background: var(--ease-surface-alt);
+  color: var(--ease-muted);
+}
+
+.coverage-chip__sub {
+  opacity: 0.75;
+}
+
+.coverage-chip__tag {
+  border: 1px solid currentColor;
+  border-radius: var(--ease-radius-pill);
+  padding: 0 5px;
+  font-size: 11px;
+  line-height: 16px;
+  opacity: 0.75;
+}
+
+.coverage--empty .coverage__hint {
+  line-height: 18px;
+}
+
+.quality {
+  margin: 12px 0;
+}
+
+.quality__head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 8px;
+}
+
+.quality__title {
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.quality__hint {
+  font-size: 12px;
+}
+
+.quality__chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.quality-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 8px;
+  border-radius: var(--ease-radius-pill);
+  background: var(--ease-surface-alt);
+  color: var(--ease-muted);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.quality-chip--ok {
+  background: var(--ease-success-soft);
+  color: var(--ease-success-ink);
+}
+
+.quality-chip--warning {
+  background: var(--ease-warning-soft);
+  color: var(--ease-warning-ink);
+}
+
+.quality-chip--error {
+  background: var(--ease-danger-soft);
+  color: var(--ease-danger-ink);
 }
 
 .draft-field {

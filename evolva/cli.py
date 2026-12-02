@@ -680,13 +680,18 @@ def run_cmd(args: argparse.Namespace) -> int:
     """Evaluate a local agent project through a declared target connector."""
     project = ProjectSpec.from_file(args.project)
     try:
+        scorer_registry, _plugins = load_scorer_plugins(project)
         target = project.build_target(args.target)
     except ValueError as exc:
         print(str(exc))
         return 2
     home = Path(args.out).expanduser().resolve() if args.out else resolve_home() / "projects" / project.id
     out_dir = home / "reports"
-    harness = EvalHarness(AgentConfig(root=project.root, eval_results_dir=out_dir), target=target)
+    harness = EvalHarness(
+        AgentConfig(root=project.root, eval_results_dir=out_dir),
+        target=target,
+        scorer_registry=scorer_registry,
+    )
     try:
         results = harness.run_file(Path(args.taskset).expanduser().resolve())
     finally:

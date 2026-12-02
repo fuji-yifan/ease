@@ -78,6 +78,7 @@ class RunIn(BaseModel):
     taskset: str = ""
     taskset_version_id: str = ""
     budget: RunBudget | None = None
+    trials: int = Field(default=1, ge=1, le=3)
 
 
 class ScanIn(BaseModel):
@@ -949,6 +950,7 @@ def create_app(*, db_path: str | Path | None = None, clinic_home: str | Path | N
                 taskset_version=version_number,
                 gate_config_json=json.dumps(gate_snapshot, ensure_ascii=False),
                 budget_json=json.dumps(budget_payload, ensure_ascii=False),
+                trials=body.trials,
             )
         except RunBusyError as exc:
             raise HTTPException(
@@ -1027,15 +1029,39 @@ def create_app(*, db_path: str | Path | None = None, clinic_home: str | Path | N
     def patch_candidate(candidate_id: str, body: CandidatePatch) -> dict[str, Any]:
         if body.status not in {"proposed", "accepted", "dismissed"}:
             raise HTTPException(400, detail={"code": "INVALID_ARGUMENT", "message": f"unsupported status: {body.status}"})
+        current = store.get_candidate(candidate_id)
+        if current is None:
+            raise HTTPException(404, detail={"code": "CANDIDATE_NOT_FOUND", "message": f"candidate not found: {candidate_id}"})
+        if current["status"] in {"applied", "exported"}:
+            verb = "写回" if current["status"] == "applied" else "导出"
+            raise HTTPException(
+                409,
+                detail={
+                    "code": "CANDIDATE_LOCKED",
+                    "message": f"候选已{verb}，状态已锁定，不能改为 {body.status}",
+                },
+            )
         candidate = store.set_candidate_status(candidate_id, body.status)
         if candidate is None:
             raise HTTPException(404, detail={"code": "CANDIDATE_NOT_FOUND", "message": f"candidate not found: {candidate_id}"})
         return ok(candidate)
 
     @app.post("/api/candidates/{candidate_id}/verify")
-    def verify(candidate_id: str) -> dict[str, Any]:
+    def verify(
+        candidate_id: str,
+        max_affected: int | None = None,
+        max_regression: int | None = None,
+        max_holdout: int | None = None,
+        min_delta: float | None = None,
+    ) -> dict[str, Any]:
+        overrides = {
+            "max_affected": max_affected,
+            "max_regression": max_regression,
+            "max_holdout": max_holdout,
+            "min_delta": min_delta,
+        }
         try:
-            return ok(verify_candidate_by_id(store, candidate_id, max_tasks=3))
+            return ok(verify_candidate_by_id(store, candidate_id, max_tasks=3, overrides=overrides))
         except KeyError as exc:
             raise HTTPException(404, detail={"code": "CANDIDATE_NOT_FOUND", "message": f"candidate not found: {candidate_id}"}) from exc
         except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:

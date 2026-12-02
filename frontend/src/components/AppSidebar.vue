@@ -50,10 +50,5 @@ const activeKey = computed(() => (route.meta.nav as string | undefined) ?? "proj
         </RouterLink>
       </div>
     </nav>
-
-    <div class="ease-sidebar__foot" :title="collapsed ? '默认只读' : undefined">
-      <span class="ease-sidebar__foot-dot" />
-      <span class="ease-sidebar__foot-label">默认只读 · 验证后可写回</span>
-    </div>
   </aside>
 </template>

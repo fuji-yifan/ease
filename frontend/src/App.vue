@@ -82,9 +82,6 @@ onMounted(() => {
         <main class="ease-main">
           <RouterView />
         </main>
-        <footer class="ease-footer">
-          评测诊断：默认只读；只有验证通过的候选才会在显式确认后写回，并保留 EASE 快照可回退。
-        </footer>
       </div>
     </div>
   </div>

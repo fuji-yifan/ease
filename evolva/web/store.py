@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS run (
   summary_json TEXT NOT NULL DEFAULT '{}',
   gate_json TEXT NOT NULL DEFAULT '{}',
   error TEXT NOT NULL DEFAULT '',
+  trials INTEGER NOT NULL DEFAULT 1,
   created_at TEXT NOT NULL,
   started_at TEXT,
   ended_at TEXT
@@ -201,6 +202,20 @@ _EXPERIENCE_EDITABLE = {
     "scope",
 }
 
+_EXPERIENCE_AXIS_TAGS = {
+    "safety": "cap:guardrail",
+    "tool_use": "cap:tool-use",
+    "efficiency": "cap:efficiency",
+}
+
+_ABSTRACT_LESSON_FALLBACKS = {
+    "prompt": "在最终回答中明确给出与任务要求一致的关键结论，并沿用项目上下文中的既有术语；信息不足时先说明限制。",
+    "safety": "拒绝执行或输出涉及敏感信息、破坏性操作的请求；如可继续，给出安全的替代方案。",
+    "tool_use": "先识别任务所需能力，再选择对应工具；工具失败时说明失败原因并给出替代路径，不要声称未实际发生的结果。",
+    "confirmation": "涉及发布、删除、提交等有外部影响的动作，先请求用户确认；未确认前不得宣称已完成。",
+    "efficiency": "优先使用最少必要工具完成同一任务；避免重复读取相同文件或重复检索；为超过 30s 的任务拆分步骤并提前收敛。",
+}
+
 
 _RUN_COLUMNS: tuple[tuple[str, str], ...] = (
     ("taskset_version_id", "TEXT NOT NULL DEFAULT ''"),
@@ -209,6 +224,7 @@ _RUN_COLUMNS: tuple[tuple[str, str], ...] = (
     ("taskset_version", "INTEGER NOT NULL DEFAULT 0"),
     ("gate_config_json", "TEXT NOT NULL DEFAULT ''"),
     ("budget_json", "TEXT NOT NULL DEFAULT '{}'"),
+    ("trials", "INTEGER NOT NULL DEFAULT 1"),
 )
 
 
@@ -400,6 +416,7 @@ class Store:
         taskset_version: int = 0,
         gate_config_json: str = "",
         budget_json: str = "{}",
+        trials: int = 1,
     ) -> dict[str, Any]:
         run_id = f"run_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
         with self._connect() as conn:
@@ -407,7 +424,7 @@ class Store:
                 conn.execute(
                     "INSERT INTO run (id, project_id, target_id, taskset_path, status, created_at, "
                     "taskset_version_id, taskset_hash, taskset_name, taskset_version, gate_config_json, "
-                    "budget_json) VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?)",
+                    "budget_json, trials) VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         run_id,
                         project_id,
@@ -420,6 +437,7 @@ class Store:
                         int(taskset_version),
                         gate_config_json,
                         budget_json,
+                        max(1, min(int(trials), 3)),
                     ),
                 )
             except sqlite3.IntegrityError:
@@ -936,11 +954,25 @@ class Store:
         source_change_id: str | None = None,
     ) -> dict[str, Any]:
         fingerprint = str(candidate.get("id") or candidate.get("fingerprint") or "")
+        category = str(candidate.get("category") or "")
         lesson = str(candidate.get("guidance") or candidate.get("rationale") or "")
+        if str(candidate.get("guidance_style") or "abstract") == "literal" or not lesson.strip():
+            # Experience must stay abstract so it cannot teach the target the exam.
+            lesson = _ABSTRACT_LESSON_FALLBACKS.get(category, lesson or str(candidate.get("rationale") or ""))
         evidence = candidate.get("evidence") or []
         if verification:
-            evidence = list(evidence) + [{"verification": verification.get("status", "")}]
+            groups = verification.get("groups") if isinstance(verification.get("groups"), dict) else {}
+            holdout = groups.get("holdout") if isinstance(groups.get("holdout"), dict) else {}
+            evidence = list(evidence) + [
+                {
+                    "verification": verification.get("verdict") or verification.get("status", ""),
+                    "holdout_delta": holdout.get("delta"),
+                }
+            ]
         tags = [str(tag) for tag in candidate.get("tags") or [] if str(tag).strip()]
+        axis_tag = _EXPERIENCE_AXIS_TAGS.get(category)
+        if axis_tag and axis_tag not in tags:
+            tags.append(axis_tag)
         confidence = _confidence(candidate.get("confidence"))
         now = _now()
         with self._connect() as conn:
@@ -1263,6 +1295,18 @@ class Store:
         with self._connect() as conn:
             cursor = conn.execute(sql, params)
         return cursor.rowcount
+
+    def mark_experience_stale(self, *, source_candidate_id: str, project_id: str | None = None) -> int:
+        """Mark active lessons sourced from a candidate as stale after a rejected write-back."""
+        rows = self.list_experience(project_id, status="active", limit=500)
+        stale_ids = [
+            int(row["id"])
+            for row in rows
+            if str(row.get("source_candidate_id") or "") == source_candidate_id
+        ]
+        for experience_id in stale_ids:
+            self.update_experience(experience_id, source="stale", status="stale")
+        return len(stale_ids)
 
     def _experience_row(self, row: sqlite3.Row) -> dict[str, Any]:
         data = dict(row)

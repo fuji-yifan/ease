@@ -134,6 +134,72 @@ def test_web_run_end_to_end(tmp_path: Path):
     assert escape.status_code == 400
 
 
+def test_web_run_with_trials_reports_stability_fields(tmp_path: Path):
+    (tmp_path / "server.py").write_text(SERVER_SCRIPT, encoding="utf-8")
+    manifest = tmp_path / "project.yaml"
+    manifest.write_text(
+        "\n".join(
+            [
+                "id: web-trials",
+                "name: Web Trials",
+                f"root: {tmp_path}",
+                "targets:",
+                "  managed:",
+                "    type: process_http",
+                "    command: ['%s', 'server.py']" % sys.executable,
+                "    health_path: /health",
+                f"    port: {_free_port()}",
+                "    startup_timeout_s: 30",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    taskset = tmp_path / "tasks.jsonl"
+    taskset.write_text(
+        '{"id":"t1","input":"hi","expected_contains":["echo:hi"]}\n'
+        '{"id":"t2","input":"bye","expected_trace_events":["tool_call"]}\n',
+        encoding="utf-8",
+    )
+
+    app = create_app(db_path=tmp_path / "clinic.db", clinic_home=tmp_path / "home")
+    client = TestClient(app)
+    project = client.post("/api/projects", json={"path": str(manifest)}).json()["data"]
+    assert project["id"] == "web-trials"
+
+    invalid = client.post(
+        "/api/runs",
+        json={"project_id": "web-trials", "target": "managed", "taskset": str(taskset), "trials": 4},
+    )
+    assert invalid.status_code == 422
+
+    response = client.post(
+        "/api/runs",
+        json={"project_id": "web-trials", "target": "managed", "taskset": str(taskset), "trials": 2},
+    )
+    assert response.status_code == 202
+    run_id = response.json()["data"]["id"]
+    assert response.json()["data"]["trials"] == 2
+
+    run = _wait_for_finish(client, run_id)
+    assert run["status"] == "finished", run
+    assert run["summary"]["passed"] == 1
+    assert run["summary"]["flaky_tasks"] == 0
+    assert run["summary"]["trial_pass_rate"] == 1.0
+
+    report = client.get(f"/api/runs/{run_id}/report").json()["data"]
+    task = report["tasks"]["t1"]
+    assert len(task["trials"]) == 2
+    assert task["pass_rate"] == 1.0
+    assert task["flaky"] is False
+    assert report["tasks"]["t2"]["skipped"] is True
+
+    events = client.get(f"/api/runs/{run_id}/events").json()["data"]
+    assert events[0]["payload"]["trials"] == 2
+    done = next(event["payload"] for event in events if event["type"] == "task_done")
+    assert len(done["trials"]) == 2
+    assert done["pass_rate"] == 1.0
+
+
 def test_web_run_generates_prompt_diff_without_writing(tmp_path: Path):
     (tmp_path / "server.py").write_text(SERVER_SCRIPT, encoding="utf-8")
     (tmp_path / "prompts").mkdir()
@@ -178,7 +244,10 @@ def test_web_run_generates_prompt_diff_without_writing(tmp_path: Path):
     prompt_candidate = next(item for item in suggestions if item["category"] == "prompt")
     assert prompt_candidate["writes_back"] is False
     assert prompt_candidate["files"][0]["path"] == "prompts/system.md"
-    assert "must-include-xyz" in prompt_candidate["files"][0]["diff"]
+    # Guidance is abstract by default: literals stay in evidence, not the diff.
+    assert "关键结论" in prompt_candidate["files"][0]["diff"]
+    assert "must-include-xyz" not in prompt_candidate["files"][0]["diff"]
+    assert prompt_candidate["guidance_style"] == "abstract"
     assert prompt.read_text(encoding="utf-8") == "You are a demo agent.\n"
 
 

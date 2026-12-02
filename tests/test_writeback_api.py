@@ -27,9 +27,13 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0"))
         body = json.loads(self.rfile.read(length))
         messages = body["messages"]
+        system = [m["content"] for m in messages if m.get("role") == "system"]
+        answer = "echo:" + messages[-1]["content"]
+        if system:
+            answer += "\\n" + "\\n".join(system)
         payload = {
             "model": "echo",
-            "choices": [{"message": {"role": "assistant", "content": "echo:" + messages[-1]["content"]}}],
+            "choices": [{"message": {"role": "assistant", "content": answer}}],
             "usage": {"prompt_tokens": 1, "completion_tokens": 1},
         }
         data = json.dumps(payload).encode()
@@ -140,6 +144,18 @@ def _external_project_dir(tmp_path: Path, base_url: str) -> Path:
     return root
 
 
+def _taskset(tmp_path: Path) -> Path:
+    """Seven dev tasks plus one explicit holdout, all expecting the abstract phrase."""
+    path = tmp_path / "tasks.jsonl"
+    rows = [{"id": f"t{i}", "input": "hi", "expected_contains": ["关键结论"]} for i in range(1, 9)]
+    rows[-1]["tags"] = ["split:holdout"]
+    path.write_text(
+        "\n".join(json.dumps(row, ensure_ascii=False) for row in rows) + "\n",
+        encoding="utf-8",
+    )
+    return path
+
+
 def _wait(client: TestClient, run_id: str, timeout: float = 30.0) -> dict:
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -164,8 +180,7 @@ def test_apply_and_rollback_flow(tmp_path: Path) -> None:
     project_root = _project_dir(tmp_path)
     target = project_root / "prompts" / "system.md"
     original = target.read_bytes()
-    taskset = tmp_path / "tasks.jsonl"
-    taskset.write_text('{"id":"t1","input":"hi","expected_contains":["must-include"]}\n', encoding="utf-8")
+    taskset = _taskset(tmp_path)
 
     client = TestClient(create_app(db_path=tmp_path / "clinic.db", clinic_home=tmp_path / "home"))
     project = client.post("/api/projects", json={"path": str(project_root)}).json()["data"]
@@ -194,7 +209,7 @@ def test_apply_and_rollback_flow(tmp_path: Path) -> None:
     change = payload["change"]
     assert change["status"] == "applied"
     assert payload["candidate"]["status"] == "applied"
-    assert "<!-- ease:begin -->" in target.read_text(encoding="utf-8")
+    assert "<!-- ease:begin:" in target.read_text(encoding="utf-8")
 
     evaluated = _wait_eval(client, change["id"])
     assert evaluated["eval"]["status"] in {"completed", "error", "unsupported"}, evaluated["eval"]
@@ -216,11 +231,10 @@ def test_apply_and_rollback_flow(tmp_path: Path) -> None:
     assert stored["status"] == "verified"
 
 
-def test_apply_rejects_drifted_file(tmp_path: Path) -> None:
+def test_apply_rebases_drifted_file(tmp_path: Path) -> None:
     project_root = _project_dir(tmp_path)
     target = project_root / "prompts" / "system.md"
-    taskset = tmp_path / "tasks.jsonl"
-    taskset.write_text('{"id":"t1","input":"hi","expected_contains":["must-include"]}\n', encoding="utf-8")
+    taskset = _taskset(tmp_path)
 
     client = TestClient(create_app(db_path=tmp_path / "clinic.db", clinic_home=tmp_path / "home"))
     project = client.post("/api/projects", json={"path": str(project_root)}).json()["data"]
@@ -233,10 +247,21 @@ def test_apply_rejects_drifted_file(tmp_path: Path) -> None:
     candidate = next(item for item in suggestions if item["category"] == "prompt")
     client.post(f"/api/candidates/{candidate['id']}/verify")
 
+    # A sibling change lands after the candidate was generated: write-back
+    # rebases onto the current content instead of rejecting the suggestion.
     target.write_text("changed after verify\n", encoding="utf-8")
     response = client.post(f"/api/candidates/{candidate['id']}/apply", json={"confirm": True})
-    assert response.status_code == 409, response.text
-    assert response.json()["error"]["code"] == "WRITE_CONFLICT"
+    assert response.status_code == 202, response.text
+    payload = response.json()["data"]
+    assert payload["change"]["status"] == "applied"
+    content = target.read_text(encoding="utf-8")
+    assert content.startswith("changed after verify\n")
+    assert "<!-- ease:begin:" in content
+
+    _wait_eval(client, payload["change"]["id"])
+    rolled = client.post(f"/api/changes/{payload['change']['id']}/rollback", json={"confirm": True})
+    assert rolled.status_code == 200, rolled.text
+    assert rolled.json()["data"]["change"]["status"] == "rolled_back"
     assert target.read_text(encoding="utf-8") == "changed after verify\n"
 
 
@@ -267,11 +292,7 @@ def test_external_apply_waits_for_manual_reevaluate(tmp_path: Path) -> None:
         base_url = f"http://127.0.0.1:{server.server_address[1]}"
         project_root = _external_project_dir(tmp_path, base_url)
         target = project_root / "prompts" / "system.md"
-        taskset = tmp_path / "tasks.jsonl"
-        taskset.write_text(
-            '{"id":"t1","input":"hi","expected_contains":["must-include"]}\n',
-            encoding="utf-8",
-        )
+        taskset = _taskset(tmp_path)
 
         client = TestClient(create_app(db_path=tmp_path / "clinic.db", clinic_home=tmp_path / "home"))
         project = client.post("/api/projects", json={"path": str(project_root)}).json()["data"]
@@ -293,7 +314,7 @@ def test_external_apply_waits_for_manual_reevaluate(tmp_path: Path) -> None:
         assert payload["eval"]["status"] == "pending_reload"
         assert payload["change"]["eval"]["status"] == "pending_reload"
         assert payload["change"]["target_lifecycle"] == "external"
-        assert "<!-- ease:begin -->" in target.read_text(encoding="utf-8")
+        assert "<!-- ease:begin:" in target.read_text(encoding="utf-8")
 
         # External targets are never auto-evaluated: the stale process would lie.
         time.sleep(0.6)

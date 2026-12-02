@@ -20,7 +20,7 @@ import {
   runAblation,
   verifyCandidate,
 } from "../api";
-import type { Ablation, Anchor, Suggestion } from "../types";
+import type { Ablation, Anchor, Suggestion, Verification, VerificationGroup } from "../types";
 
 const props = defineProps<{ id: string }>();
 const router = useRouter();
@@ -48,10 +48,27 @@ const STATUS_LABELS: Record<string, string> = {
   accepted: "已接受",
   dismissed: "已忽略",
   verified: "已验证",
+  weak: "证据不足",
   rejected: "未通过",
+  unsupported: "不支持影子验证",
+  error: "验证失败",
   exported: "已导出",
   applying: "写回中",
   applied: "已写回",
+};
+
+const VERDICT_LABELS: Record<string, string> = {
+  verified: "已验证",
+  weak: "证据不足",
+  rejected: "未通过",
+  unsupported: "不支持",
+  error: "验证失败",
+};
+
+const GROUP_LABELS: Record<string, string> = {
+  affected: "受影响任务",
+  regression: "回归任务",
+  holdout: "留出集",
 };
 
 const ablationColumns = [
@@ -97,11 +114,65 @@ function riskTone(risk: string): Tone {
   return "success";
 }
 
-async function setStatus(item: Suggestion, status: "accepted" | "dismissed") {
+function verdictLabel(verification: Verification): string {
+  const verdict = verification.verdict ?? (verification.ok ? "verified" : "rejected");
+  return VERDICT_LABELS[verdict] ?? verdict;
+}
+
+function verdictTone(verification: Verification): Tone {
+  const verdict = verification.verdict ?? (verification.ok ? "verified" : "rejected");
+  if (verdict === "verified") return "success";
+  if (verdict === "weak") return "warning";
+  if (verdict === "rejected") return "danger";
+  return "secondary";
+}
+
+// 旧 verify_json 没有 groups：把现有 tasks 视为 affected 组（见文档 §6.3）。
+function legacyGroup(verification: Verification): VerificationGroup | null {
+  const tasks = verification.tasks ?? [];
+  if (!tasks.length) return null;
+  return {
+    task_ids: tasks.map((task) => task.task_id),
+    before_avg: verification.before_avg ?? null,
+    after_avg: verification.after_avg ?? null,
+    delta: verification.delta ?? null,
+    regressions: [],
+  };
+}
+
+function verificationGroups(
+  verification: Verification,
+): { key: string; label: string; group: VerificationGroup }[] {
+  if (verification.groups) {
+    return (["affected", "regression", "holdout"] as const).map((key) => ({
+      key,
+      label: GROUP_LABELS[key],
+      group: verification.groups![key],
+    }));
+  }
+  const legacy = legacyGroup(verification);
+  return legacy ? [{ key: "affected", label: GROUP_LABELS.affected, group: legacy }] : [];
+}
+
+function groupScore(group: VerificationGroup): string {
+  if (!group.task_ids.length) return "无任务";
+  return `${group.task_ids.length} 任务 · 前 ${group.before_avg ?? "—"} → 后 ${group.after_avg ?? "—"} · Δ ${group.delta ?? "—"}`;
+}
+
+// 与后端锁定口径一致：accepted/applied/exported 都不能再改状态
+function isAcceptedOrApplied(item: Suggestion): boolean {
+  return item.status === "accepted" || item.status === "applied" || item.status === "exported";
+}
+
+function isApplied(item: Suggestion): boolean {
+  return item.status === "applied";
+}
+
+async function dismiss(item: Suggestion) {
   actingId.value = item.id;
   try {
-    await patchCandidate(item.id, status);
-    toast.success(status === "accepted" ? "已接受该建议" : "已忽略该建议");
+    await patchCandidate(item.id, "dismissed");
+    toast.success("已忽略该建议");
     await load();
   } catch (error) {
     toast.error(errorMessage(error));
@@ -115,8 +186,13 @@ async function verify(item: Suggestion) {
   try {
     const result = await verifyCandidate(item.id);
     const verification = result.verification;
-    if (verification.status === "verified") toast.success("影子重跑通过，评分未回归");
-    else toast.warning(`影子重跑未通过：${verification.detail ?? verification.status}`);
+    if (verification.status === "verified") {
+      toast.success("影子验证通过：受影响任务提升，回归集与留出集未回退");
+    } else if (verification.status === "weak") {
+      toast.warning(`影子验证证据不足：${verification.detail ?? "缺少留出集或提升未达门槛"}`);
+    } else {
+      toast.warning(`影子验证未通过：${verification.detail ?? verification.status}`);
+    }
     await load();
   } catch (error) {
     toast.error(errorMessage(error));
@@ -140,9 +216,9 @@ async function confirmApply() {
     toast.success(
       result.eval?.status === "pending_reload"
         ? `已写回 ${result.change.files.length} 个文件；外部目标需重新构建/重启后，在变更记录中点击「重新评测」`
-        : `已写回 ${result.change.files.length} 个文件，正在后台重跑受影响任务`,
+        : `已写回 ${result.change.files.length} 个文件，正在后台重跑受影响任务；可继续处理其他建议`,
     );
-    router.push(`/projects/${result.change.project_id}/changes?change=${result.change.id}`);
+    await load();
   } catch (error) {
     toast.error(errorMessage(error));
   } finally {
@@ -250,7 +326,7 @@ async function openAnchor(item: Suggestion, path: string, anchor: Anchor) {
 <template>
   <AppPageHeader
     title="建议中心"
-    subtitle="基于本次评测证据生成的改进建议。默认只读；通过影子验证的候选可以显式写回源码，并在变更记录中回退。"
+    subtitle="基于本次评测证据生成的改进建议。"
     back
     back-label="返回评测"
     @back="router.push(`/runs/${props.id}`)"
@@ -262,10 +338,6 @@ async function openAnchor(item: Suggestion, path: string, anchor: Anchor) {
       </VaButton>
     </template>
   </AppPageHeader>
-
-  <VaAlert color="info" title="受控写回" border="left" class="block-gap">
-    候选默认只读。只有「已验证」的候选才会出现「写回源码」入口：写回前会展示文件与行级 diff，并创建 EASE 快照，之后可在「变更记录」页按快照精确回退。
-  </VaAlert>
 
   <div class="panel">
     <div class="ablation-head">
@@ -318,8 +390,25 @@ async function openAnchor(item: Suggestion, path: string, anchor: Anchor) {
             <div class="chip-row">
               <StatusChip :label="categoryLabel(item.category)" tone="info" />
               <StatusChip :label="`风险：${item.risk}`" :tone="riskTone(item.risk)" />
+              <StatusChip
+                v-if="item.guidance_style"
+                :label="item.guidance_style === 'literal' ? '字面量指引（高风险）' : '抽象规则'"
+                :tone="item.guidance_style === 'literal' ? 'danger' : 'info'"
+              />
+              <StatusChip v-if="item.overfit_risk === 'high'" label="过拟合风险：高" tone="danger" />
+              <StatusChip
+                v-else-if="item.overfit_risk === 'medium'"
+                label="过拟合风险：中"
+                tone="warning"
+              />
               <StatusChip :label="`置信度 ${item.confidence}`" tone="info" />
               <StatusChip :label="statusLabel(item.status)" :tone="statusTone(item.status)" />
+              <StatusChip
+                v-if="!item.files.length"
+                label="无可写文件"
+                tone="secondary"
+                title="建议内容已存在于源码中，或该类别只提供指引、没有可写的目标文件"
+              />
             </div>
           </div>
           <div class="suggestion-actions">
@@ -327,18 +416,11 @@ async function openAnchor(item: Suggestion, path: string, anchor: Anchor) {
             <div class="chip-row actions">
               <VaButton
                 size="small"
-                class="ease-btn-primary"
-                :loading="actingId === item.id"
-                @click="setStatus(item, 'accepted')"
-              >
-                接受
-              </VaButton>
-              <VaButton
-                size="small"
                 preset="secondary"
                 class="ease-btn-outline"
                 :loading="actingId === item.id"
-                @click="setStatus(item, 'dismissed')"
+                :disabled="isAcceptedOrApplied(item)"
+                @click="dismiss(item)"
               >
                 忽略
               </VaButton>
@@ -347,6 +429,7 @@ async function openAnchor(item: Suggestion, path: string, anchor: Anchor) {
                 preset="secondary"
                 class="ease-btn-outline"
                 :loading="actingId === item.id"
+                :disabled="isApplied(item)"
                 @click="verify(item)"
               >
                 影子验证
@@ -367,9 +450,19 @@ async function openAnchor(item: Suggestion, path: string, anchor: Anchor) {
                 preset="secondary"
                 class="ease-btn-outline"
                 :loading="actingId === item.id"
+                :disabled="isApplied(item)"
                 @click="exportToOutbox(item)"
               >
                 导出 outbox
+              </VaButton>
+              <VaButton
+                v-if="item.status === 'applied' && item.project_id"
+                size="small"
+                preset="secondary"
+                class="ease-btn-outline"
+                @click="router.push(`/projects/${item.project_id}/changes`)"
+              >
+                查看变更
               </VaButton>
             </div>
           </div>
@@ -432,8 +525,12 @@ async function openAnchor(item: Suggestion, path: string, anchor: Anchor) {
           <AppCollapse :title="`影子验证 · ${statusLabel(item.verification.status)}`">
             <div class="chip-row verification-chips">
               <StatusChip
+                :label="`结论：${verdictLabel(item.verification)}`"
+                :tone="verdictTone(item.verification)"
+              />
+              <StatusChip
                 :label="item.verification.detail ?? item.verification.status"
-                :tone="item.verification.ok ? 'success' : 'danger'"
+                :tone="verdictTone(item.verification)"
               />
               <StatusChip
                 :label="`前 ${item.verification.before_avg ?? '—'} → 后 ${item.verification.after_avg ?? '—'}`"
@@ -443,6 +540,20 @@ async function openAnchor(item: Suggestion, path: string, anchor: Anchor) {
                 :label="`Δ ${item.verification.delta ?? '—'}`"
                 :tone="(item.verification.delta ?? 0) >= 0 ? 'success' : 'danger'"
               />
+              <StatusChip v-if="item.verification.holdout_missing" label="缺少留出集" tone="warning" />
+            </div>
+            <div v-if="verificationGroups(item.verification).length" class="verification-groups">
+              <div
+                v-for="row in verificationGroups(item.verification)"
+                :key="row.key"
+                class="verification-group-row"
+              >
+                <span class="verification-group-label">{{ row.label }}</span>
+                <span class="mono">{{ groupScore(row.group) }}</span>
+                <span v-if="row.group.regressions.length" class="mono muted">
+                  回归：{{ row.group.regressions.join(", ") }}
+                </span>
+              </div>
             </div>
             <div v-if="item.verification.tasks?.length" class="table-wrap">
               <VaDataTable
@@ -633,6 +744,29 @@ async function openAnchor(item: Suggestion, path: string, anchor: Anchor) {
 
 .verification-chips {
   margin-bottom: 12px;
+}
+
+.verification-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.verification-group-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 10px;
+  padding: 6px 12px;
+  border: 1px solid var(--ease-line);
+  border-radius: var(--ease-radius-md);
+  background: var(--ease-surface-alt);
+}
+
+.verification-group-label {
+  font-size: 12px;
+  color: var(--ease-muted);
 }
 
 .verification-overlay {

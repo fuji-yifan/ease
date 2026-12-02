@@ -288,6 +288,7 @@ export function createRun(input: {
   taskset?: string;
   taskset_version_id?: string;
   budget?: RunBudget;
+  trials?: number;
 }): Promise<Run> {
   return request<Run>("/api/runs", { method: "POST", body: JSON.stringify(input) });
 }

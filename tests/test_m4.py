@@ -37,9 +37,12 @@ class Handler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(length))
         messages = body["messages"]
         system = [m["content"] for m in messages if m.get("role") == "system"]
+        answer = "echo:" + messages[-1]["content"]
+        if system:
+            answer += "\\n" + "\\n".join(system)
         payload = {
             "model": "echo",
-            "choices": [{"message": {"role": "assistant", "content": "echo:" + messages[-1]["content"]}}],
+            "choices": [{"message": {"role": "assistant", "content": answer}}],
             "usage": {"prompt_tokens": 1, "completion_tokens": 1},
         }
         data = json.dumps(payload).encode()
@@ -89,6 +92,22 @@ def _project(tmp_path: Path) -> ProjectSpec:
         encoding="utf-8",
     )
     return ProjectSpec.from_file(manifest)
+
+
+def _taskset(tmp_path: Path) -> Path:
+    """Seven dev tasks plus one explicit holdout, all expecting the abstract phrase.
+
+    The echo server mirrors system messages into the answer, so the shadow
+    overlay makes dev/holdout tasks pass while earlier runs fail.
+    """
+    path = tmp_path / "tasks.jsonl"
+    rows = [{"id": f"t{i}", "input": "hi", "expected_contains": ["关键结论"]} for i in range(1, 9)]
+    rows[-1]["tags"] = ["split:holdout"]
+    path.write_text(
+        "\n".join(json.dumps(row, ensure_ascii=False) for row in rows) + "\n",
+        encoding="utf-8",
+    )
+    return path
 
 
 def _report() -> dict:
@@ -179,10 +198,12 @@ def test_verify_candidate_shadow_reruns_without_writing(tmp_path: Path):
         [{"id": "t1", "input": "hi", "expected_contains": ["must-include"]}],
         target_name="managed",
     )
-    assert result["status"] == "verified", result
-    assert result["ok"] is True
+    # One task means no holdout group: improvement cannot be verified, only weak.
+    assert result["status"] == "weak", result
+    assert result["ok"] is False
+    assert result["holdout_missing"] is True
     assert result["tasks"][0]["task_id"] == "t1"
-    assert result["before_avg"] == 0.0 and result["after_avg"] == 0.0
+    assert result["before_avg"] == 0.0 and result["after_avg"] == 1.0
     assert "must-include" in result["overlay"]
     assert (tmp_path / "prompts" / "system.md").read_text(encoding="utf-8") == original
 
@@ -447,8 +468,7 @@ def _tool_result(response: dict) -> dict:
 
 def test_mcp_server_exposes_clinic_tools(tmp_path: Path):
     spec = _project(tmp_path)
-    taskset = tmp_path / "tasks.jsonl"
-    taskset.write_text('{"id":"t1","input":"hi","expected_contains":["must-include"]}\n', encoding="utf-8")
+    taskset = _taskset(tmp_path)
     store = Store(tmp_path / "clinic.db")
     _register(store, spec)
     server = ClinicMCPServer(store, RunWorker(store, tmp_path / "home"))
@@ -513,7 +533,7 @@ def test_mcp_server_exposes_clinic_tools(tmp_path: Path):
     report = _tool_result(
         server.handle({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "get_report", "arguments": {"run_id": run["id"]}}})
     )
-    assert report["summary"]["total"] == 1
+    assert report["summary"]["total"] == 8
     assert server.handle({"jsonrpc": "2.0", "id": 9, "method": "nope"})["error"]["code"] == -32601
 
 
@@ -541,8 +561,7 @@ def test_mcp_stdio_loop_handles_initialize_and_tools(tmp_path: Path):
 
 def test_experience_ablation_reports_with_and_without(tmp_path: Path):
     spec = _project(tmp_path)
-    taskset = tmp_path / "tasks.jsonl"
-    taskset.write_text('{"id":"t1","input":"hi","expected_contains":["must-include"]}\n', encoding="utf-8")
+    taskset = _taskset(tmp_path)
     store = Store(tmp_path / "clinic.db")
     _register(store, spec)
     server = ClinicMCPServer(store, RunWorker(store, tmp_path / "home"))
@@ -586,11 +605,18 @@ def test_experience_ablation_reports_with_and_without(tmp_path: Path):
 
 def test_web_candidate_verify_export_and_experience(tmp_path: Path):
     spec = _project(tmp_path)
-    taskset = tmp_path / "tasks.jsonl"
-    taskset.write_text('{"id":"t1","input":"hi","expected_contains":["must-include"]}\n', encoding="utf-8")
+    taskset = _taskset(tmp_path)
     app = create_app(db_path=tmp_path / "clinic.db", clinic_home=tmp_path / "home")
     client = TestClient(app)
     client.post("/api/projects", json={"path": str(spec.manifest_path)})
+    store = Store(tmp_path / "clinic.db")
+    seeded = store.create_experience(
+        project_id="m4-demo",
+        title="给出关键结论",
+        lesson="在最终回答中明确给出关键结论，并说明限制",
+        category="prompt",
+        confidence=0.7,
+    )
     run_id = client.post(
         "/api/runs", json={"project_id": "m4-demo", "target": "managed", "taskset": str(taskset)}
     ).json()["data"]["id"]
@@ -606,6 +632,8 @@ def test_web_candidate_verify_export_and_experience(tmp_path: Path):
     suggestions = client.get(f"/api/runs/{run_id}/suggestions").json()["data"]
     candidate = next(item for item in suggestions if item["category"] == "prompt")
     candidate_id = candidate["id"]
+    assert candidate["used_experience"]
+    assert "[经验]" in candidate["guidance"]
 
     accepted = client.patch(f"/api/candidates/{candidate_id}", json={"status": "accepted"}).json()["data"]
     assert accepted["status"] == "accepted"
@@ -613,6 +641,8 @@ def test_web_candidate_verify_export_and_experience(tmp_path: Path):
     verified = client.post(f"/api/candidates/{candidate_id}/verify").json()["data"]
     assert verified["verification"]["status"] == "verified", verified
     assert verified["candidate"]["status"] == "verified"
+    usage = store.get_experience(seeded["id"])
+    assert usage["usage_count"] == 1 and usage["success_count"] == 1
 
     exported = client.post(f"/api/candidates/{candidate_id}/export").json()["data"]
     assert exported["has_diff"] is True
@@ -620,7 +650,11 @@ def test_web_candidate_verify_export_and_experience(tmp_path: Path):
     assert Path(exported["diff_path"]).is_file()
     assert client.get(f"/api/candidates/{candidate_id}").json()["data"]["status"] == "exported"
 
-    experience = client.get("/api/projects/m4-demo/experience", params={"q": "must-include"}).json()["data"]
+    locked = client.patch(f"/api/candidates/{candidate_id}", json={"status": "proposed"})
+    assert locked.status_code == 409
+    assert locked.json()["error"]["code"] == "CANDIDATE_LOCKED"
+
+    experience = client.get("/api/projects/m4-demo/experience", params={"q": "关键结论"}).json()["data"]
     assert experience
     assert experience[0]["category"] == "prompt"
 

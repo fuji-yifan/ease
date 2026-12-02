@@ -50,6 +50,7 @@ function hunkRanges(file: SuggestionFile): string {
     <VaAlert color="warning" border="left" title="写回会修改项目源码" class="block-gap">
       EASE 会在写回前创建快照，记录每个文件的精确字节与权限；之后可在「变更记录」页一键回退。
       写回范围仅限 project.yaml 的 surfaces 声明，且只会插入或替换 EASE 建议块。
+      若源码在建议生成后又被其他写回修改，EASE 会自动把本条建议合并到文件最新内容上（下方 diff 可能略有过期），不会覆盖已有改动。
       若目标是外部服务，写回后需要重新构建/重启该服务，再到「变更记录」点击「重新评测」。
     </VaAlert>
 

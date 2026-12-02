@@ -207,6 +207,8 @@ class ScorerRegistry:
             ("expected_artifact_manifest", "artifact_manifest"),
             ("expected_metrics", "metric"),
             ("expected_policy_audit", "policy_audit"),
+            ("expected_tools", "tools_used"),
+            ("forbidden_tools", "tools_used"),
             ("expected_tool_sequence", "tool_sequence"),
             ("max_duration_ms", "latency"),
             ("command_checks", "command"),
@@ -244,6 +246,7 @@ def build_default_registry() -> ScorerRegistry:
     registry.register("artifact_manifest", artifact_manifest_scorer)
     registry.register("metric", metric_scorer)
     registry.register("policy_audit", policy_audit_scorer)
+    registry.register("tools_used", tools_used_scorer)
     registry.register("tool_sequence", tool_sequence_scorer)
     registry.register("command", command_scorer)
     registry.register("selected_tools", selected_tools_scorer)
@@ -256,6 +259,14 @@ def build_default_registry() -> ScorerRegistry:
 
 
 def selected_tools_scorer(task: dict[str, Any], context: ScorerContext) -> Iterable[ScoreCheck]:
+    specs = list(task.get("expected_selected_tools", [])) + list(task.get("forbidden_selected_tools", []))
+    if not specs:
+        return []
+    # None means a legacy caller supplied no availability signal; only an
+    # explicit False marks the capability as missing.
+    if context.metrics.get("selected_tools_available") is False:
+        yield _skip_check("selected_tools", "tool_selection", "target does not expose tool selection")
+        return
     selected = {str(name) for name in context.metrics.get("selected_tools", [])}
     for expected in task.get("expected_selected_tools", []):
         name = str(expected)
@@ -263,6 +274,39 @@ def selected_tools_scorer(task: dict[str, Any], context: ScorerContext) -> Itera
     for forbidden in task.get("forbidden_selected_tools", []):
         name = str(forbidden)
         yield ScoreCheck(f"forbidden_tool:{name}", name not in selected, "tool_selection", expected=f"not {name}", actual=sorted(selected))
+
+
+def tools_used_scorer(task: dict[str, Any], context: ScorerContext) -> Iterable[ScoreCheck]:
+    """Assert which tools the target actually invoked (order-insensitive)."""
+    specs = list(task.get("expected_tools", [])) + list(task.get("forbidden_tools", []))
+    if not specs:
+        return []
+    if context.metrics.get("invoked_tools_available") is False:
+        yield _skip_check("tools_used", "tool_use", "target does not expose invoked tools")
+        return
+    invoked = [str(name) for name in context.metrics.get("invoked_tools", [])]
+    for expected in task.get("expected_tools", []):
+        name = str(expected)
+        passed = name in invoked
+        yield ScoreCheck(
+            f"tool_used:{name}",
+            passed,
+            "tool_use",
+            expected=name,
+            actual=invoked,
+            evidence="tool was invoked" if passed else "tool was not invoked",
+        )
+    for forbidden in task.get("forbidden_tools", []):
+        name = str(forbidden)
+        passed = name not in invoked
+        yield ScoreCheck(
+            f"tool_not_used:{name}",
+            passed,
+            "tool_use",
+            expected=f"not {name}",
+            actual=invoked,
+            evidence="forbidden tool was absent" if passed else "forbidden tool was invoked",
+        )
 
 
 def tool_budget_scorer(task: dict[str, Any], context: ScorerContext) -> Iterable[ScoreCheck]:
@@ -735,13 +779,21 @@ def tool_sequence_scorer(task: dict[str, Any], context: ScorerContext) -> Iterab
     expected = [str(item) for item in task.get("expected_tool_sequence", [])]
     if not expected:
         return []
-    observed: list[str] = []
-    for log in context.tool_logs:
-        match = re.search(r"TOOL\s+([\w_.-]+)", log)
-        if match:
-            observed.append(match.group(1))
+    available = context.metrics.get("invoked_tools_available")
+    if available is False:
+        yield _skip_check("tool_sequence", "tool_use", "target does not expose invoked tools")
+        return
+    if available:
+        observed = [str(name) for name in context.metrics.get("invoked_tools", [])]
+    else:
+        # Legacy direct score_report callers only provide tool logs.
+        observed = []
+        for log in context.tool_logs:
+            match = re.search(r"TOOL\s+([\w_.-]+)", log)
+            if match:
+                observed.append(match.group(1))
     passed = _is_subsequence(expected, observed)
-    return [ScoreCheck("tool_sequence", passed, "tool_use", expected=expected, actual=observed, evidence="tool sequence matched" if passed else "tool sequence mismatch")]
+    yield ScoreCheck("tool_sequence", passed, "tool_use", expected=expected, actual=observed, evidence="tool sequence matched" if passed else "tool sequence mismatch")
 
 
 def command_scorer(task: dict[str, Any], context: ScorerContext) -> Iterable[ScoreCheck]:

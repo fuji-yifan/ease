@@ -7,7 +7,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from evolva.project.advisor import build_suggestions, load_suggestions, write_suggestions
+from evolva.project.advisor import build_suggestions, load_suggestions, retrieve_lessons, write_suggestions
 from evolva.project.outbox import export_candidate as export_candidate_to_outbox
 from evolva.project.scanner import is_writeback_supported
 from evolva.project.verifier import verify_candidate as verify_candidate_shadow
@@ -32,6 +32,7 @@ def merge_history(store: Store, project_id: str, items: list[dict[str, Any]]) ->
         record = store.get_candidate(str(item.get("id") or ""))
         merged["status"] = record["status"] if record else "proposed"
         merged["verification"] = record["verification"] if record else {}
+        merged["project_id"] = str(record["project_id"]) if record else project_id
         merged["related_experience"] = store.search_experience(
             project_id, f"{item.get('title', '')} {item.get('guidance', '')}", limit=3
         )
@@ -52,7 +53,8 @@ def suggestions_for_run(store: Store, run: dict[str, Any], *, refresh: bool = Fa
     spec = spec_with_store_targets(store, project)
     tasks = load_tasks(run["taskset_path"])
     report = json.loads(Path(report_path).read_text(encoding="utf-8"))
-    items = write_suggestions(report_path, report, spec=spec, tasks=tasks)
+    lessons = retrieve_lessons(store, str(run["project_id"]), report, tasks)
+    items = write_suggestions(report_path, report, spec=spec, tasks=tasks, lessons=lessons)
     store.upsert_candidates(run_id=str(run["id"]), project_id=str(run["project_id"]), candidates=items)
     return merge_history(store, str(run["project_id"]), items)
 
@@ -61,9 +63,10 @@ def verify_candidate_by_id(
     store: Store,
     candidate_id: str,
     *,
-    max_tasks: int = 3,
+    max_tasks: int | None = 3,
     extra_overlay: str = "",
     persist: bool = True,
+    overrides: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Shadow-rerun one candidate and optionally persist its verification."""
     candidate = store.get_candidate(candidate_id)
@@ -88,8 +91,10 @@ def verify_candidate_by_id(
         target_name=target_name,
         max_tasks=max_tasks,
         extra_overlay=extra_overlay,
+        overrides=overrides,
     )
     if persist:
+        previous = dict(candidate.get("verification") or {})
         store.set_candidate_verification(candidate_id, result)
         store.add_event(
             str(run["id"]),
@@ -104,6 +109,14 @@ def verify_candidate_by_id(
                 source_run_id=str(candidate.get("run_id") or ""),
                 source_candidate_id=candidate_id,
             )
+        used_ids = [
+            int(item["id"])
+            for item in candidate.get("used_experience") or []
+            if isinstance(item, dict) and item.get("id") is not None
+        ]
+        verdict = str(result.get("verdict") or result.get("status") or "")
+        if used_ids and verdict and str(previous.get("verdict") or "") != verdict:
+            store.record_experience_usage(used_ids, success=verdict == "verified")
     return {"candidate": store.get_candidate(candidate_id), "verification": result}
 
 

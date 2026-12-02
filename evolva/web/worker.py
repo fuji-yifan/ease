@@ -8,8 +8,9 @@ from typing import Any
 
 from evolva.config import AgentConfig
 from evolva.eval.goals import GateConfig, load_gate
-from evolva.eval.harness import EvalHarness
-from evolva.project.advisor import write_suggestions
+from evolva.eval.harness import EvalHarness, combine_trial_results
+from evolva.eval.scorer_plugins import load_scorer_plugins
+from evolva.project.advisor import retrieve_lessons, write_suggestions
 from evolva.project.attribution import attribute_report, attribute_task
 from evolva.project.taskset_gen import parse_jsonl_text
 from evolva.web.store import Store
@@ -120,20 +121,25 @@ class RunWorker:
             for check in (result.score_report or {}).get("checks", [])
             if not check.get("passed") and not check.get("skipped")
         ]
-        self._emit(
-            run_id,
-            "task_done",
-            {
-                "task_id": result.id,
-                "status": "skipped" if result.skipped else ("passed" if result.passed else "failed"),
-                "score": result.score,
-                "duration_ms": result.duration_ms,
-                "skip_reason": result.skip_reason,
-                "failed_checks": failed_checks,
-                "attribution": attribution,
-                "vetoed": bool((result.score_report or {}).get("vetoes")),
-            },
-        )
+        payload = {
+            "task_id": result.id,
+            "status": "skipped" if result.skipped else ("passed" if result.passed else "failed"),
+            "score": result.score,
+            "duration_ms": result.duration_ms,
+            "skip_reason": result.skip_reason,
+            "failed_checks": failed_checks,
+            "attribution": attribution,
+            "vetoed": bool((result.score_report or {}).get("vetoes")),
+        }
+        if result.trials:
+            payload.update(
+                {
+                    "trials": result.trials,
+                    "pass_rate": (result.trial_passed / result.trial_total) if result.trial_total else 0.0,
+                    "flaky": result.flaky,
+                }
+            )
+        self._emit(run_id, "task_done", payload)
 
     def _execute(self, run_id: str) -> None:
         run = self.store.get_run(run_id)
@@ -158,6 +164,7 @@ class RunWorker:
                     raise ValueError(f"taskset line {errors[0]['line']}: {errors[0]['error']}")
             gate_config, gate_error = self._gate_for_run(run, Path(run["taskset_path"]))
             display_name = Path(taskset_name).stem
+            trials = max(1, min(int(run.get("trials") or 1), 3))
             # total is emitted up front so the UI can show "done / total"
             # progress from the first event instead of waiting for the report.
             self._emit(
@@ -168,12 +175,18 @@ class RunWorker:
                     "project_id": project["id"],
                     "target": target_row["name"],
                     "total": len(tasks),
+                    "trials": trials,
                 },
             )
             spec = spec_with_store_targets(self.store, project)
+            scorer_registry, _plugins = load_scorer_plugins(spec)
             adapter = spec.build_target(target_row["name"])
             report_dir = self.clinic_home / "projects" / project["id"] / "reports"
-            harness = EvalHarness(AgentConfig(root=spec.root, eval_results_dir=report_dir), target=adapter)
+            harness = EvalHarness(
+                AgentConfig(root=spec.root, eval_results_dir=report_dir),
+                target=adapter,
+                scorer_registry=scorer_registry,
+            )
             self.store.update_run(run_id, status="running")
             budget = dict(run.get("budget") or {})
             budget_started = time.monotonic()
@@ -216,8 +229,15 @@ class RunWorker:
                         self._emit_task_done(run_id, result)
                     break
                 task_id = str(task.get("id", "unnamed"))
-                self._emit(run_id, "task_started", {"task_id": task_id})
-                result = harness.run_task(task)
+                self._emit(run_id, "task_started", {"task_id": task_id, "trials": trials})
+                trial_results = []
+                for _trial in range(trials):
+                    if self.is_cancelled(run_id):
+                        self.store.update_run(run_id, status="cancelled", ended_at=_now())
+                        self._emit(run_id, "run_cancelled", {"run_id": run_id})
+                        return
+                    trial_results.append(harness.run_task(task))
+                result = combine_trial_results(trial_results) if trials > 1 else trial_results[0]
                 attempted += 1
                 results.append(result)
                 verdict = attribute_task(task, result)
@@ -265,7 +285,8 @@ class RunWorker:
             report_dir.mkdir(parents=True, exist_ok=True)
             report_path = report_dir / f"{run_id}.json"
             report_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-            suggestions = write_suggestions(report_path, payload, spec=spec, tasks=tasks)
+            lessons = retrieve_lessons(self.store, str(project["id"]), payload, tasks)
+            suggestions = write_suggestions(report_path, payload, spec=spec, tasks=tasks, lessons=lessons)
             self.store.upsert_candidates(run_id=run_id, project_id=project["id"], candidates=suggestions)
             self._emit(run_id, "suggestions_ready", {"run_id": run_id, "count": len(suggestions)})
             self.store.update_run(

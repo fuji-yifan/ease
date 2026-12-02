@@ -15,6 +15,7 @@ from evolva.project.diff import (
     detect_newline,
     diff_stats,
     encode_guidance_text,
+    guidance_block_key,
     normalize_newlines,
     unified_diff,
 )
@@ -174,12 +175,6 @@ def build_apply_plan(
             ) from exc
         if len(before) > max_bytes:
             raise WriteBackError("WRITE_CONFLICT", f"文件超出可写大小上限：{rel_path}")
-        if _sha256(before) != before_sha:
-            raise WriteBackError(
-                "WRITE_CONFLICT",
-                f"文件在候选生成后被修改：{rel_path}",
-                detail={"path": rel_path},
-            )
 
         bom = before.startswith(codecs.BOM_UTF8)
         try:
@@ -195,16 +190,37 @@ def build_apply_plan(
             )
 
         block_lines = _block_lines(entry, candidate)
+        # Suggestions generated before per-suggestion blocks carry no key; derive
+        # it from their guidance so the same scoped block logic still applies.
+        block_key = str(entry.get("block_key") or "").strip() or guidance_block_key(
+            str(candidate.get("guidance") or "")
+        )
+        # The kind lets a newer suggestion of the same category supersede older
+        # blocks instead of accumulating them in the file.
+        block_kind = (
+            str(entry.get("block_kind") or candidate.get("category") or "").strip() or None
+        )
         text = normalize_newlines(decoded)
-        after = encode_guidance_text(text, block_lines, newline=newline, bom=bom)
-        if _sha256(after) != after_sha:
+        after = encode_guidance_text(
+            text, block_lines, newline=newline, bom=bom, key=block_key, kind=block_kind
+        )
+        if _sha256(before) == before_sha and _sha256(after) != after_sha:
+            # Planned against this exact file: the stored after-image must match
+            # the deterministic rendering, otherwise the candidate is stale.
             raise WriteBackError(
                 "WRITE_CONFLICT",
                 f"候选内容与当前项目版本不一致：{rel_path}",
                 detail={"path": rel_path},
             )
+        # When the file changed after generation (e.g. a sibling suggestion was
+        # written back first), the guidance block is rebased onto the current
+        # content instead of rejecting the suggestion: block upsert only adds or
+        # replaces EASE's own block and never touches the rest of the file. The
+        # snapshot records the current pre-image, so rollback stays correct.
         if after == before:
-            raise WriteBackError("NO_CHANGES", f"文件已包含该建议：{rel_path}")
+            # This file already carries the suggestion; skip it and keep any
+            # remaining files writable.
+            continue
 
         new_text = normalize_newlines(after.decode("utf-8-sig" if bom else "utf-8"))
         diff = unified_diff(rel_path, text, new_text)
@@ -229,7 +245,7 @@ def build_apply_plan(
         )
 
     if not planned:
-        raise WriteBackError("NO_WRITABLE_FILES", "候选没有可写回的文件")
+        raise WriteBackError("NO_CHANGES", "源码已包含该建议，无需写回")
     return ApplyPlan(
         candidate_id=str(candidate.get("id") or ""),
         root=root,

@@ -40,6 +40,10 @@ class ProjectSpec:
     surfaces: dict[str, list[str]] = field(default_factory=dict)
     safety: dict[str, Any] = field(default_factory=dict)
     scenario_aliases: dict[str, str] = field(default_factory=dict)
+    advisor: dict[str, Any] = field(default_factory=dict)
+    verification: dict[str, Any] = field(default_factory=dict)
+    scorer_plugins: list[str] = field(default_factory=list)
+    capabilities: dict[str, Any] = field(default_factory=dict)
     manifest_path: Path | None = None
 
     @classmethod
@@ -78,6 +82,13 @@ class ProjectSpec:
             for key, value in dict(data.get("scenario_aliases") or {}).items()
             if str(key).strip() and str(value).strip()
         }
+        raw_plugins = data.get("scorer_plugins") or []
+        if not isinstance(raw_plugins, list):
+            raise ValueError("scorer_plugins must be a list of .py paths inside the project root")
+        scorer_plugins = [str(item).strip() for item in raw_plugins if str(item).strip()]
+        capabilities = data.get("capabilities") or {}
+        if not isinstance(capabilities, dict):
+            raise ValueError("capabilities must be an object with agents/axes/session")
         spec = cls(
             id=project_id,
             name=str(data.get("name") or project_id),
@@ -86,6 +97,10 @@ class ProjectSpec:
             surfaces=surfaces,
             safety=safety,
             scenario_aliases=scenario_aliases,
+            advisor=dict(data.get("advisor") or {}),
+            verification=dict(data.get("verification") or {}),
+            scorer_plugins=scorer_plugins,
+            capabilities=capabilities,
             manifest_path=manifest_path,
         )
         spec.validate()
