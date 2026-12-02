@@ -1,354 +1,143 @@
-<p align="center">
-  <img src="assets/evolva-poster.jpeg" alt="Evolva - Local Agent Harness" width="680" />
-</p>
+# EASE · Evaluation-driven Agent Self-Evolution
 
-<h1 align="center">Evolva</h1>
+> Run one deterministic evaluation against a local agent and get explainable evidence plus verifiable improvement suggestions — **read-only by default; verified candidates can be written back explicitly, with snapshots for rollback**.
 
-<p align="center">
-  <strong>Run agents locally. Preserve the evidence. Keep execution inside explicit boundaries.</strong><br />
-  A workbench for real repositories: it can plan, use tools, recover work, and explain what it did.
-</p>
+EASE is an evaluation and self-evolution advisory system for local agent projects. Its agent-engine kernel is ported from [Evolva](https://github.com/koppx/Evolva) (Apache-2.0); on top of that kernel, the target-connection layer, white-box scanning layer, and web product layer are built from scratch:
 
-<p align="center">
-  <a href="README.md">中文</a> ·
-  <a href="#quick-start">Quick Start</a> ·
-  <a href="#capabilities">Capabilities</a> ·
-  <a href="#loop-engineering">Loop Engineering</a> ·
-  <a href="#production-boundaries">Production</a>
-</p>
+- Connect to any local agent: **a running service**, or **a process started and managed by EASE**
+- Run deterministic evaluations against a unified task set, with explainable scores and evidence
+- Mine improvement candidates (prompt / skill docs / config) from failed trajectories
+- Validate candidates with **shadow reruns** to prove they actually help
+- Produce unified diffs and advisory notes; **nothing is written back by default** — only shadow-verified candidates can be applied after explicit confirmation, and every write keeps an EASE snapshot for rollback (no commits, no PRs)
 
-<p align="center">
-  <a href="https://github.com/koppx/Evolva/stargazers">
-    <img alt="GitHub stars" src="https://img.shields.io/github/stars/koppx/Evolva?style=for-the-badge&logo=github&label=Stars&color=EAD58B&labelColor=0B0B0F&cacheSeconds=1800" />
-  </a>
-  <img alt="Local First" src="https://img.shields.io/badge/Local--First-Agent%20Harness-2E8B57?style=for-the-badge&labelColor=0B0B0F" />
-  <img alt="Python" src="https://img.shields.io/badge/Python-3.10%2B-FFF0B3?style=for-the-badge&labelColor=0B0B0F" />
-  <img alt="License" src="https://img.shields.io/badge/License-Apache--2.0-D6A84F?style=for-the-badge&labelColor=0B0B0F" />
-</p>
+---
 
-<p align="center">
-  <img src="assets/tui-mockup.svg" alt="Evolva TUI Workbench" width="100%" />
-</p>
+## Why "EASE"
 
-Once an agent starts working in a real repository, answer quality is only part of the job. It also needs to find the right context, use tools within clear limits, recover from failures, and leave a record people can review. Evolva is built around those needs.
+| Stage | What the system does |
+|---|---|
+| Connect | Attach to a target: external / managed access |
+| Evaluate | Deterministic assertions + trajectory assertions + LLM judge |
+| Evidence | Failure clustering, root-cause attribution, citable evidence chains |
+| Advise | Structured increments + diffs, with impact scope and risk |
+| Verify | Shadow reruns against the same task set to measure actual gains |
+| Retain | Experience library with RAG; later suggestions retrieve past lessons |
 
-```text
-Plan -> Act -> Observe -> Evaluate -> Evolve
+---
+
+## Core Loop
+
+```
+connect target → scan project → prepare task set → evaluate → score / gate
+      → mine evidence → generate candidates → shadow-rerun verify → export diff
 ```
 
-- **Bounded before execution**: policy, approvals, and sandbox backends govern files, Shell, Python, and MCP.
-- **Stateful during execution**: workflows, loops, and sessions preserve progress for recovery and retry.
-- **Evidence after execution**: traces, artifacts, and evals record results; only verified experience reaches Memory or Skills.
+## Two Access Modes
+
+| | Running service (external) | Managed process (managed) |
+|---|---|---|
+| Prerequisite | The agent is already running and exposes an OpenAI-compatible endpoint | You provide a start command; EASE spawns the process |
+| Lifecycle | Owned by the user | Port polling until ready → evaluate → process-group teardown |
+| To the upper layers | Identical (same `TargetAdapter`) | Identical |
+
+Target protocols go beyond OpenAI-compatible APIs: `http_json` lets a manifest declare request templates and response extraction paths, supporting plain JSON and SSE streaming — custom routes such as `POST /api/v1/agent/chat` work without code changes. The `mcp` connector evaluates a stdio MCP server directly: the evaluation prompt is passed as the first string argument of the target tool, the answer is the tool's text output, and one process is reused across tasks.
+
+## Tech Stack
+
+- **Engine**: Python 3.12 · FastAPI · Pydantic v2 · SQLite
+- **Model access**: OpenAI SDK / LiteLLM
+- **RAG**: sentence-transformers (bge-small-zh) · sqlite-vec
+- **Protocols**: HTTP / OpenAI-compatible · custom JSON / SSE (`http_json`) · MCP (stdio / streamable HTTP)
+- **Frontend**: Vue 3 · Vite · Vuestic UI · Pinia
+- **Sample targets**: LangGraph.js · NestJS · Prisma/MySQL
+
+## Layout
+
+```
+evolva/                 # agent kernel (ported from Evolva) + self-built connectors/project/web layers
+  connectors/           # target connections: native / http_openai / http_json / process_http / mcp
+  project/              # white-box layer: discover / manifest / scanner / diff / safety
+  web/                  # web service: store / worker / FastAPI / SSE
+frontend/               # Vue3 frontend (projects / task sets / runs / suggestions)
+docs/                   # product, development, and API docs
+```
 
 ## Quick Start
 
-Python 3.10+ is required. [uv](https://docs.astral.sh/uv/) is recommended:
+> Commands use `evolva`; the legacy `agentclinic` console script remains as a compatibility alias with identical behavior.
 
 ```bash
-git clone https://github.com/koppx/Evolva.git
-cd Evolva
-uv sync
-uv run evolva
+# 0. Install (Python side)
+python -m pip install -e ".[dev,web]"
+
+# One-click start
+#   Windows cmd / double-click: start.bat
+#   WSL / Git Bash: ./start.sh
+# Optional: SKIP_FRONTEND=1 ./start.sh starts backend only; API_PORT=8790 changes the port
+
+# Manual start:
+# 1. Start the EASE API
+evolva serve --host 127.0.0.1 --port 8787
+
+# 2. Start the frontend (another terminal)
+cd frontend && npm install && npm run dev
+# Open http://127.0.0.1:5173
+
+# 3. Point EASE at a project root; it auto-detects the runtime and writes a manifest
+#    (stored under ~/.ease; project sources are never touched)
+evolva init --project ./my-agent
+# Skip this step if a project.yaml already exists
+
+# 4. No task set yet? Let EASE generate one (offline rule-based by default)
+evolva taskset generate --project ./my-agent --mode rules
+# Output: ~/.ease/projects/my-agent/tasksets/generated.jsonl
+# --dry-run previews content; --mode auto appends LLM-generated tasks when OPENAI_API_KEY is set
+
+# Or run an evaluation purely from the CLI (reports and suggestions go under ~/.ease/)
+evolva run --project ~/.ease/projects/my-agent/project.yaml \
+           --taskset ~/.ease/projects/my-agent/tasksets/generated.jsonl \
+           --target managed
+
+# Reports and suggestions land in ~/.ease/projects/<id>/reports/
+#   <run>.json             evaluation report
+#   <run>.suggestions.json suggestion candidates (with unified diffs; nothing written back)
+
+# Optional: slice declared surfaces into deterministic section anchors (file:line ranges;
+# suggestions can link straight to a section)
+# evolva project scan --project ~/.ease/projects/my-agent/project.yaml --max-anchors 100 --json
+
+# 5. Mount EASE as an MCP stdio server in any MCP client
+evolva mcp-server
 ```
 
-Or install a global command with pipx:
+> On first start, if `~/.ease` does not exist but `~/.agentclinic` does, EASE **copies** the old directory and generates an `ease.db` snapshot; the old directory is kept read-only and never deleted. `EASE_HOME` picks a different location (the legacy `AGENTCLINIC_HOME` variable is still recognized).
 
-```bash
-pipx install git+https://github.com/koppx/Evolva.git
-evolva
-```
+The web UI's "connect project" flow also accepts a project root directly (Windows paths such as `D:\frontend\my-agent` are converted to WSL paths automatically): click **Detect** to preview the generated manifest with notes and warnings, then **Confirm** to register it.
 
-Inside the TUI, run `/config wizard` to connect any OpenAI-compatible model. Without a model, file tools, traces, workflows, and evals remain available in local rule mode.
+Web pages: project list → connection config (target / surfaces) → task-set management → evaluation runs (live SSE events) → suggestion center → change records → experience library. Task sets are archived per project under `<ease_home>/projects/<project_id>/tasksets/`; the task-set page supports per-project selection, preview, rename, delete, and same-name overwrite. "Generate task set" supports rule-based generation (offline) and optional LLM augmentation; generated tasks are previewed/edited before saving. The project page remembers the last task set per target and can start a run directly. The suggestion center supports accept/dismiss, shadow verification, outbox export, controlled write-back, and RAG ablation with/without the experience library; only `verified` candidates show "write back to source", with file- and line-level diffs shown before applying, and affected tasks are re-evaluated automatically after write-back.
 
-```text
-/config wizard             Configure model, base_url, api_key, and temperature
-/repo build                Index the current repository
-/rag ingest docs           Incrementally ingest local knowledge documents
-/rag status                Inspect sources, chunks, and retrieval backend
-Review this repository     Start a task
-/trace list                Inspect execution records
-/session list              List persisted sessions
-/resume                    List and continue interrupted agent runs
-/doctor                    Check the Provider endpoint, protocol, and credentials
-/permissions               Inspect or change the permission mode
-/cancel                    Stop the active task, or press Ctrl+C
-/rewind                    Preview the latest run's file checkpoint
-```
+Candidate lifecycle: `proposed → accepted/dismissed`, shadow reruns move candidates to `verified/rejected`, write-back enters `applying → applied`, and export marks them `exported`. Shadow verification and export only write to `<ease_home>/projects/<id>/outbox/` and SQLite. Write-back is restricted to files declared in manifest `surfaces` **and** Markdown / plain text (`.md/.markdown/.mdx/.txt/.prompt`): an EASE snapshot is stored first (`<ease_home>/projects/<id>/changes/<change_id>/`), then the file is replaced atomically; the "change records" page can roll back to any snapshot precisely. Code files (`.ts/.py` etc.) declared in `surfaces` are scanned only — they never receive write-backs.
 
-Runtime state lives under `.evolva/`, separate from source code. Set `EVOLVA_RUNTIME_HOME` to place it on a dedicated volume.
+Post-write evaluation: managed targets (`process_http`) re-run affected tasks automatically; external targets (`http_openai/http_json`) are not restarted automatically — the evaluation is flagged "pending reload" until you rebuild/restart and click "re-evaluate" on the change page. If an old task set uses scenario names the target no longer knows, map them via `scenario_aliases` in the manifest.
 
-> **Security note:** the default `local` backend is for development. It does not isolate host reads or processes. Production requires an isolated backend; see [Production Boundaries](#production-boundaries).
+The MCP server exposes seven tools — `list_projects / list_tasksets / generate_taskset / run_eval / get_report / propose_candidate / verify_candidate` — and deliberately provides no write-back tool.
 
-## Capabilities
+## Docs
 
-| Use case | What Evolva provides | Entry |
-| --- | --- | --- |
-| Understand a repository | File, symbol, reference, and pluggable semantic retrieval | `/repo` |
-| Retrieve knowledge | Intent routing, hybrid recall, memory fusion, and traceable citations | `/rag` |
-| Execute work | Dynamic tool selection, native tool calls, conflict-aware patches, diffs, and tests | Chat / `/run` |
-| Run complex processes | Recoverable workflows and quality-gated loops | `/workflow` / `/loop` |
-| Coordinate roles | Task Router, dependency DAGs, bounded sub-agents, conflict detection, and synthesis | `/agents` |
-| Review and regress | Trace, artifact manifests, replay, and JSONL evals | `/trace` / `evolva eval` |
-| Retain experience | Namespaced Memory and Skills with TTL, conflicts, and verification | `/memory` / `/dream` |
+| Doc | Content |
+|---|---|
+| [docs/PRODUCT.md](docs/PRODUCT.md) | Product positioning, users, loop, pages, metrics, demo script |
+| [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | Architecture, core abstractions, patch list, milestones, test strategy |
+| [docs/API.md](docs/API.md) | HTTP API, SSE, report and candidate contracts, task-set format, data tables |
+| [docs/UPSTREAM_README.md](docs/UPSTREAM_README.md) | Original readme of Evolva, the kernel source project (archived) |
 
-## Architecture
+## Relationship with Evolva
 
-<p align="center">
-  <img src="assets/architecture.png" alt="Evolva Agent Architecture" width="100%" />
-</p>
+- The agent kernel (execution engine, memory, skills, RAG, loops, workflow, tool layer) is ported verbatim from [Evolva](https://github.com/koppx/Evolva) (Apache-2.0); its copyright notice is retained in LICENSE as the license requires.
+- The evaluation layer adapts the kernel in exactly two ways: the eval entry point takes an injected `TargetAdapter` (Evolva's native agent becomes `EvolvaTargetAdapter`, used for regression self-tests), and checks whose capabilities the target lacks are marked `skipped` and excluded from the score denominator (upstream counted them as failures).
+- The target-connection layer (connectors), the white-box layer (project), and the web product layer (web + frontend) are all built from scratch.
+- EASE is an independent project and does not track Evolva upstream. The internal Python package stays named `evolva` only because the ported kernel files import it; the product name is **EASE** and the CLI entry point is `evolva`.
 
-The runtime has three main lanes:
+## License
 
-1. **Reasoning & State**: TUI, Core, Session, Context, RAG, and Repo Index organize task context by intent, relevance, and budget.
-2. **Guarded Execution**: calls pass through policy, approval, and sandbox controls; production command execution requires strong isolation.
-3. **Evidence & Learning**: the main loop checks readback, diff, or test evidence before completion; bounded recovery handles failures, checkpoints resume interrupted runs, and only verified experience is promoted.
-
-Optional model tiers provide ordered failover through `EVOLVA_MODEL_FAST`, `EVOLVA_MODEL_CODING`, `EVOLVA_MODEL_REASONING`, and comma-separated `EVOLVA_MODEL_FALLBACKS`. With no tier configured, Evolva continues to use `OPENAI_MODEL`.
-
-## RAG Knowledge Retrieval
-
-RAG is intended for team documentation, policies, and runbooks, and is managed separately from the code repository index. Evolva first decides whether a request needs knowledge, memory, or repository evidence, then assembles retrieved evidence inside a bounded context. The existing Task Router still decides whether a complex task should use multiple agents.
-
-```bash
-evolva rag ingest docs --namespace engineering --metadata collection=runbooks --yes
-evolva rag search "how do we roll back a failed release" --namespace engineering
-evolva rag status --namespace engineering --json
-evolva rag delete docs/legacy.md --namespace engineering --yes
-```
-
-The index is stored at `.evolva/rag/index.json`. Re-ingestion reuses unchanged sources only when their vectors are complete, and directory synchronization removes missing documents only with explicit `--prune`. Missing or changed sources are excluded from retrieval until re-ingested. Knowledge uses `[K#]` citations and governed memory uses `[M#]`. Evaluation accepts only citations actually rendered into the prompt with minimum lexical support for the associated claim; failures are recorded in `rag_generation_eval` and exposed as alertable metrics.
-
-Retrieved content always enters the prompt as untrusted data and cannot override Policy or authorize tools. Namespaces are the local isolation boundary; enterprise deployments should map identity to namespaces outside the model.
-
-## Loop Engineering
-
-Loops are for work that repeats and must be verified. A natural-language request becomes a reviewable draft before execution; each phase can declare dependencies, budgets, gates, and artifacts.
-
-<p align="center">
-  <img src="assets/loop-engineering.jpeg" alt="Evolva Loop Engineering" width="100%" />
-</p>
-
-```text
-/loop Run release checks: tests, typing, and security evals
-/loop revise Fix only related modules and retry at most twice
-/loop confirm
-/loop execute
-/loop save release-check
-```
-
-Built-in loops:
-
-| Loop | Purpose |
-| --- | --- |
-| `release-readiness-loop` | Check tests, CLI, Trace, and Dream state before release |
-| `eval-regression-loop` | Run regressions and preserve failures as verifiable candidates |
-| `repo-improvement-loop` | Index a repository, scan it, and feed evidence back into the runtime |
-| `dream-loop` | Generate improvement candidates from Trace, Eval, and Memory |
-
-A Loop is an engineering feedback cycle. Workflow is the general DAG layer underneath it.
-
-## Workflow / MCP / Memory
-
-<p align="center">
-  <img src="assets/workflow-mcp-memory.png" alt="Evolva Workflow MCP Memory Loop" width="100%" />
-</p>
-
-Workflow supports successful-node resume, node retries, conditions, timeouts, bounded parallelism, and failure compensation.
-
-```json
-{
-  "id": "repository_review",
-  "nodes": [
-    {
-      "id": "search",
-      "type": "tool",
-      "tool": "repo_index_search",
-      "args": {"query": "policy sandbox"},
-      "retries": 1
-    },
-    {
-      "id": "review",
-      "type": "role",
-      "role": "reviewer",
-      "depends_on": ["search"],
-      "task": "Review risks using {{search}}"
-    }
-  ]
-}
-```
-
-```bash
-evolva workflow path/to/workflow.json --yes
-```
-
-MCP servers inherit an environment allowlist by default and support trust levels, per-tool allow/deny rules, and Docker isolation. Memory and Skill governance separates “stored for audit” from “allowed into the prompt”; expired, conflicting, quarantined, or rolled-back items do not influence the agent automatically.
-
-## Self-Evolution
-
-<p align="center">
-  <img src="assets/evolva-dreaming-loop.jpeg" alt="Evolva Dreaming Loop" width="100%" />
-</p>
-
-“Evolution” is a conservative promotion pipeline, not permission for an agent to rewrite itself without review:
-
-```text
-Evidence -> Hypothesis -> Candidate -> Verifier -> Promotion
-```
-
-`/dream apply` creates candidates. `/dream verify --promote` writes only passing lessons to Memory or Skills. If a promoted verifier later regresses, assets attributed to that fingerprint are rolled back. A candidate can also be reverted explicitly with `evolva dream rollback <candidate_id>`.
-
-```text
-/evolve audit
-/dream
-/dream backlog
-/dream verify --promote
-```
-
-## Eval and Observability
-
-Eval Harness turns behavior into JSONL contracts across answers, trace events, tool order, artifacts, policy decisions, and runtime metrics.
-
-```bash
-evolva eval evals/tasks/security.jsonl --yes \
-  --baseline evals/baselines/security.json \
-  --min-score 1.0 \
-  --no-regression
-```
-
-Live-model suites can additionally enforce availability, P95 latency, and cost:
-
-```bash
-evolva eval path/to/live-suite.jsonl \
-  --require-llm \
-  --max-p95-ms 30000 \
-  --max-cost-usd 1.00
-```
-
-Metrics are stored locally and can be exported as Prometheus text or OTLP-shaped JSON:
-
-```bash
-evolva metrics prometheus
-evolva metrics otlp --limit 1000
-evolva metrics prune
-```
-
-## Production Boundaries
-
-Evolva can execute code, so a workspace directory is not a security boundary by itself:
-
-| Layer | Guarantee |
-| --- | --- |
-| File-tool path checks | Built-in file tools cannot escape the project root |
-| Policy and approval | Dangerous patterns can be denied; high-risk calls can require once/session approval |
-| Local backend | Convenient for development, but does not isolate host reads, processes, or network |
-| Docker backend | Read-only project mount, explicit writable roots, dropped capabilities, no-new-privileges, and resource limits |
-
-Recommended production startup:
-
-```bash
-export EVOLVA_PROFILE=prod
-export EVOLVA_SANDBOX_BACKEND=docker
-export EVOLVA_SANDBOX_CONTAINER_NETWORK=none
-export EVOLVA_RUNTIME_HOME=/secure/runtime/evolva
-
-evolva sandbox smoke
-evolva
-```
-
-The production profile denies Shell and Python when no isolated backend is available. Third-party MCP servers should independently set `isolation: docker`, an environment allowlist, and a tool allowlist.
-
-API keys can default to an owner-only `0600` runtime config. To use the operating-system credential store:
-
-```bash
-uv sync --extra credentials
-export EVOLVA_CREDENTIAL_BACKEND=keyring
-uv run evolva
-```
-
-Audit legacy state before upgrading it:
-
-```bash
-evolva migrate state
-evolva migrate state --apply
-```
-
-See [Production Operations](docs/production-operations.md), [State Migrations](docs/state-migrations.md), and the [Security Policy](SECURITY.md).
-
-## Commands
-
-<details>
-<summary><strong>TUI Slash Commands</strong></summary>
-
-```text
-/config wizard                  Configure a model
-/session list|new|use|rename    Manage sessions
-/session fork|retry             Branch or retry the latest turn
-/resume [run_id|latest]         List or continue interrupted agent runs
-/retry                          Retry the latest failed input
-/rewind [show|apply]            Preview or restore files changed by a run
-/queue [clear]                  Inspect or clear queued input
-/cancel                         Stop the active task
-/doctor                         Test the Provider endpoint and API protocol
-/permissions [mode]             Inspect or change the permission mode
-/repo build|status|search       Manage the repository index
-/rag ingest|search|status       Manage and search local knowledge
-/rag delete <source>            Remove a source from a namespace
-/trace list|show|context        Inspect execution evidence
-/memory [query|stats|recent]    Inspect long-term memory
-/mcp add|remove|tools|health    Manage MCP servers
-/loop <request>                 Generate a Loop draft
-/loop confirm|execute|save      Confirm, run, and save a Loop
-/dream status|backlog|verify    Manage improvement candidates
-/workflow <json-path>           Run a Workflow
-/run <tool> <json>              Call a tool directly
-/help                           Show complete help
-```
-
-</details>
-
-| Shortcut | Action |
-| --- | --- |
-| `F2` / `F4` | Switch model / open provider setup |
-| `Ctrl+R` / `Ctrl+X` | Show traces / latest context events |
-| `Ctrl+T` | Toggle tool logs |
-| `Ctrl+C` | Interrupt the active run; clear an idle draft |
-| `Ctrl+D` | Exit; active work, drafts, and queued input require confirmation |
-| `Shift+Tab` | Cycle `ask`, `accept-edits`, `plan`, and `bypass` permission modes |
-| `Ctrl+J` / `Shift+Enter` | Insert a new line |
-| `Up` / `Down` | Navigate input history |
-| `PageUp` / `PageDown` | Scroll the conversation |
-| `Tab` | Complete a Slash Command |
-| `Esc` | Clear the current input |
-
-## Development
-
-```bash
-uv sync --extra dev
-uv run ruff check evolva tests
-uv run mypy evolva
-uv run coverage run -m pytest -q
-uv run coverage report
-uv build
-```
-
-CI also runs the `smoke`, `repo_index`, `rag`, `security`, `scorers`, `trace_artifacts`, and 43-case `agent_quality` eval baselines.
-
-## Project Governance
-
-- [Changelog](CHANGELOG.md)
-- [Contributing](CONTRIBUTING.md)
-- [Security](SECURITY.md)
-- [Apache-2.0 License](LICENSE)
-
-## Star History
-
-<p align="center">
-  <a href="https://www.star-history.com/#koppx/Evolva&Date">
-    <img src="https://api.star-history.com/svg?repos=koppx/Evolva&type=Date" alt="Evolva Star History" width="100%" />
-  </a>
-</p>
-
-<p align="center">
-  <strong>Evolva</strong> · Local-first, inspectable, self-evolving Agent Harness.<br />
-  If you are building evaluable, replayable, governable agent systems, consider giving Evolva a star.
-</p>
+Apache-2.0. The kernel source project Evolva is also Apache-2.0; its copyright and license notices are retained as the license requires.

@@ -8,7 +8,7 @@ not maintained unless a release note says otherwise.
 ## Reporting a vulnerability
 
 Do not open a public issue for a suspected vulnerability. Use GitHub's private
-security advisory flow for `koppx/Evolva` and include:
+security advisory flow for `fuji-yifan/ease` and include:
 
 - affected version or commit;
 - reproduction steps and expected impact;

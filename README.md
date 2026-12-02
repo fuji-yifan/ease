@@ -2,7 +2,7 @@
 
 > Evaluation-driven Agent Self-Evolution：给本地 Agent 做一次确定性评测，拿到可解释的证据与可验证的改进建议——**默认只读；验证通过的候选可显式写回，并保留快照随时回退**。
 
-EASE 是一个面向本地 Agent 项目的评测与自进化建议系统。它基于 [Evolva](https://github.com/koppx/Evolva) 的评测引擎，新增目标连接层、白盒扫描层和 Web 产品层：
+EASE 是一个面向本地 Agent 项目的评测与自进化建议系统。它的 agent 引擎内核移植自 [Evolva](https://github.com/koppx/Evolva)（Apache-2.0），在其之上自研目标连接层、白盒扫描层和 Web 产品层：
 
 - 连接任意本地 Agent：**已在运行的服务**，或**由 EASE 托管启动的进程**
 - 用统一任务集跑确定性评测，输出可解释的分数与证据
@@ -54,7 +54,7 @@ EASE 是一个面向本地 Agent 项目的评测与自进化建议系统。它�
 ## 目录
 
 ```
-evolva/                 # 上游引擎（最小侵入改造）
+evolva/                 # agent 内核（移植自 Evolva）+ 自研 connectors/project/web 层
   connectors/           # 目标连接层：native / http_openai / http_json / process_http / mcp
   project/              # 白盒层：discover / manifest / scanner / diff / safety
   web/                  # Web 服务：store / worker / FastAPI / SSE
@@ -127,15 +127,15 @@ MCP Server 暴露 `list_projects / list_tasksets / generate_taskset / run_eval /
 | [docs/PRODUCT.md](docs/PRODUCT.md) | 产品定位、用户、闭环、页面、指标、演示剧本 |
 | [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | 架构、核心抽象、精确 patch 清单、里程碑、测试策略 |
 | [docs/API.md](docs/API.md) | HTTP API、SSE、报告与候选契约、任务集格式、数据表 |
-| [docs/UPSTREAM_README.md](docs/UPSTREAM_README.md) | 上游 Evolva 原始说明（保留归档） |
+| [docs/UPSTREAM_README.md](docs/UPSTREAM_README.md) | 内核来源项目 Evolva 的原始说明（归档） |
 
 ## 与 Evolva 的关系
 
-- 引擎、评分、门禁、RAG、Loop 的算法沿用上游，行为保持兼容。
-- 新增「目标连接层」与「白盒层」，把上游对内置 Agent 的强耦合解耦。
-- 上游原生 Agent 退化为 `EvolvaTargetAdapter`，用于回归自测。
-- 内部 Python 包名仍为 `evolva`，便于同步上游；对外产品名为 **EASE**，CLI 主入口为 `evolva`。
+- agent 内核（执行引擎、记忆、技能、RAG、Loop、workflow、工具层）自 [Evolva](https://github.com/koppx/Evolva)（Apache-2.0）原样移植，其版权声明按协议保留于 LICENSE。
+- 评测层在内核上做了两处适配：评测入口注入 `TargetAdapter`（Evolva 原生 Agent 退化为 `EvolvaTargetAdapter`，用于回归自测）；能力缺失的检查项按 `skipped` 处理，不计入得分分母（上游原判失败）。
+- 目标连接层（connectors）、白盒层（project）与 Web 产品层（web + frontend）全部自研。
+- EASE 是独立项目，不跟随 Evolva 上游演进；内部 Python 包名沿用 `evolva` 仅因内核文件的 import 路径依赖它，对外产品名为 **EASE**，CLI 主入口为 `evolva`。
 
 ## 许可
 
-Apache-2.0，随上游保持一致。
+Apache-2.0。内核来源项目 Evolva 同为 Apache-2.0，其版权与许可声明按协议保留。

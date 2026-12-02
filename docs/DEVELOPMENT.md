@@ -1,10 +1,10 @@
 # EASE — 项目开发文档
 
 > 版本：v1.0
-> 基线：koppx/Evolva（Apache-2.0）
-> 定位：以 Evolva 为评测引擎，通过 Web 界面连接本地 agent 项目，自动评测并输出**可执行的改进建议 + diff**。
+> 内核来源：koppx/Evolva（Apache-2.0，agent 内核原样移植）
+> 定位：独立项目。agent 引擎内核移植自 Evolva，在其上自研目标连接、白盒扫描与 Web 产品层：通过 Web 界面连接本地 agent 项目，自动评测并输出**可执行的改进建议 + diff**。
 >
-> 命名约定：对外产品名 **EASE（评测驱动的智能体自进化）**，CLI 主入口为 `evolva`（旧名 `agentclinic` 保留为兼容别名），内部 Python 包保持 `evolva`（便于同步上游）。
+> 命名约定：对外产品名 **EASE（评测驱动的智能体自进化）**，CLI 主入口为 `evolva`（旧名 `agentclinic` 保留为兼容别名），内部 Python 包保持 `evolva`（内核文件的 import 路径依赖它）。
 
 ---
 
@@ -25,14 +25,14 @@
 
 - 不做自动写回、自动提交、自动开 PR（写回必须显式确认）。
 - 不评测只有浏览器 UI、没有可编程入口的 agent。
-- 不修改上游 Evolva 既有评测语义，不重写 Scorer 算法。
+- 不重写 Scorer 算法；对移植内核评测语义的适配仅限两处——注入 `TargetAdapter`、能力缺失按 `skipped` 计（不计入分母）。
 - 不引入 Docker（受开发环境约束）。
 
 ### 1.3 关键约束
 
 | 约束 | 说明 |
 |---|---|
-| 最小侵入 | 上游文件只做注入点改造，native 路径必须保持行为一致 |
+| 内核保持 | 移植的内核文件保持原样，只做注入点改造，native 路径行为与改造前一致 |
 | 默认只读 | 评测、验证与导出对被检项目只读；只有 verified 候选显式确认后才写回 surfaces |
 | 能力感知 | 目标不具备的能力（trace / memory / setup）对应检查项标记 `skipped`，不是 `failed` |
 | 安全 | 禁止 `shell=True`、SSRF 防护、路径越界防护、密钥脱敏 |
@@ -53,7 +53,7 @@
 └───────────────────────┬─────────────────────────────────┘
                         │
 ┌───────────────────────▼─────────────────────────────────┐
-│  引擎层（上游 Evolva）                                    │
+│  引擎层（Evolva 内核）                                    │
 │  EvalHarness → ScorerRegistry → Gate                     │
 │  DreamEngine / EvolutionAnalyzer / RAG / Loop            │
 └───────────────────────┬─────────────────────────────────┘
@@ -134,7 +134,7 @@ class TargetAdapter(ABC):
 
 ### 3.3 证据包
 
-`EvidenceBundle` 是 Dream 与 Analyzer 的唯一输入，解耦上游对 `agent.tracer` 的强依赖。
+`EvidenceBundle` 是 Dream 与 Analyzer 的唯一输入，解耦内核对 `agent.tracer` 的强依赖。
 
 ```python
 @dataclass
@@ -222,11 +222,11 @@ web/                        # Vue3 + Vite + Element Plus + Pinia
 
 ## 5. 精确 patch 清单
 
-> 行号基于当前 fork 基线；实施时以 `grep` 定位为准。
+> 行号为编写文档时的参考位置；实施时以 `grep` 定位为准。
 
 | # | 文件 | 位置 | 改动 | 兼容策略 |
 |---|---|---|---|---|
-| P1 | `evolva/eval/harness.py` | :54 `self.agent = EvolvaAgent(...)` | `self.target = target or EvolvaTargetAdapter(config)`；`self.agent` 仅在 native 时返回底层实例 | 上游测试走 native |
+| P1 | `evolva/eval/harness.py` | :54 `self.agent = EvolvaAgent(...)` | `self.target = target or EvolvaTargetAdapter(config)`；`self.agent` 仅在 native 时返回底层实例 | 移植的原测试走 native |
 | P1 | 同上 | :99 `self.agent.chat(...)` | `traj = self.target.run(RunRequest(...))` | — |
 | P1 | 同上 | :102 / :114 | tracer / usage 改读 `traj.trace` / `traj.usage` | native 内部仍用原 tracer |
 | P1 | 同上 | :159 `ScorerContext(agent=self.agent)` | 增加 `target`、`trace` 字段 | 旧字段保留 |
@@ -297,7 +297,7 @@ web/                        # Vue3 + Vite + Element Plus + Pinia
 
 ### 6.3 `connectors/evolva_native.py`
 
-包装 `EvolvaAgent`，把 `chat()` 的结果映射为 `Trajectory`，`trace` 从 tracer 取。用于保证上游测试不变、也作为自测用例。
+包装 `EvolvaAgent`，把 `chat()` 的结果映射为 `Trajectory`，`trace` 从 tracer 取。用于保证移植过来的内核原测试不变、也作为自测用例。
 
 ### 6.4 `project/manifest.py`
 
@@ -333,6 +333,8 @@ safety:
 
 `scenario_aliases` 在 `${task.scenario}` 渲染前生效，未命中的场景原样透传（`http_json` 与 `process_http` 均支持）。
 
+带会话的目标可声明 `session: task`，并在 `request` 里放 `sessionId: ${session_id}`：同一任务的多轮 `turns` 复用 SSE `session` 事件捕获的会话 id，任务一换就清空重开，避免不同任务串会话（`session: reuse` 仍是整个连接复用）。
+
 ### 6.5 `project/scanner.py`（已实现）
 
 - 只读遍历 `surfaces` 中的 glob，产出 `SurfaceFile {key, rel_path, path, text, sha256, newline, bom, writable}`。
@@ -345,8 +347,8 @@ safety:
 
 - `PathGuard` 拒绝绝对路径、`..` 越界与 deny 段。
 - 建议引擎基于报告证据（失败断言、skipped 原因、效率指标）生成候选：`prompt / safety / tool_use / efficiency / observability / capability`。
-- 只在声明了 surface 时把约束写入带 `ease:begin/end` 标记的 guidance 块，并生成 `unified diff`；重复生成会替换旧块而不是追加。历史文件里的 `evolva:begin/end` 旧标记仍会被原地识别与更新，新文件统一写新标记。
-- 候选缓存到 `<report>.suggestions.json`，每个候选带 `writes_back: false`（表示「当前未写回」）。M4 起候选同步写入 SQLite 并支持生命周期、影子验证与 outbox 导出。写回是独立状态机：仅 `verified` 候选可经 `/api/candidates/{id}/apply` 进入 `applying → applied`，写回前创建快照，仅写入 manifest `surfaces` 声明的文件。
+- 只在声明了 surface 时把约束写入带 `ease:begin/end` 标记的 guidance 块，并生成 `unified diff`；新建议按 guidance 哈希写入独立的 `ease:begin:<hash> kind=<category>` 块，不同类别的建议可在同一文件共存，同类别的旧块会被新建议自动替换（无 kind 的历史块在行级内容相近时自动迁移），文件不会堆积过时块；无 key 的旧块与 `evolva:begin/end` legacy 标记仍被原地识别与更新。
+- 候选缓存到 `<report>.suggestions.json`，每个候选带 `writes_back: false`（表示「当前未写回」）。M4 起候选同步写入 SQLite 并支持生命周期、影子验证与 outbox 导出。写回是独立状态机：仅 `verified` 候选可经 `/api/candidates/{id}/apply` 进入 `applying → applied`，写回前创建快照，仅写入 manifest `surfaces` 声明的文件。写回时基于文件**最新内容**重算 after：文件在候选生成后被其他写回修改时自动 rebase（块 upsert 只增删 EASE 自己的块，不覆盖其余内容）；文件已含该建议则跳过，全部文件已含时返回 `NO_CHANGES`；`before_sha256` 仅用于识别候选是否仍基于当前版本，匹配时才校验 `after_sha256`。
 - 生成期只对可写文本 surface（`.md/.markdown/.mdx/.txt/.prompt`）产出 `files[].diff`；`.ts/.py` 等代码文件即使声明在 `surfaces` 里也只参与扫描，不会得到 diff，`apply_supported=false`。写回器同样以 `UNSUPPORTED_SURFACE_KIND` 拒绝代码文件，避免把 Markdown 追加进源码。
 
 ### 6.7 `web/worker.py`（已实现）
@@ -443,7 +445,11 @@ GET    /api/targets/{id}/health
 
 `requires` 声明所需能力；target 不满足时该任务 `skipped`。
 
-### 7.2 报告契约（在 upstream 基础上只增不改）
+**工具断言（P0-A1）**：任务可用 `expected_tools`（必须调用）、`forbidden_tools`（禁止调用）与 `expected_tool_sequence`（按顺序出现）配合 `tools_used` / `tool_sequence` 评分器。工具名必须来自能力目录或项目上下文。目标未暴露工具调用信号（`invoked_tools_available=false`）时检查记为 `skipped`；声明可用但列表为空则失败。`split:holdout` / `split:dev` 标签决定三集验证的留出集（无显式标签且任务 ≥8 时按 `sha256(task_id) % 5 == 0` 确定性抽取）。
+
+LLM 任务集生成会先解析技能 frontmatter，构建能力目录（Agent/scenarios/tools + 会话能力），再按覆盖契约生成：每个 Agent 场景至少一条、横切轴（routing/boundary/guardrail/tool-use/confirmation/multi-turn/efficiency）各至少一条，`tags` 带 `cap:<axis>`。草稿响应附 `coverage` 与未覆盖告警；单条 `turns` 会被规范成 `input`。任务不再只见 surfaces 文本，避免只生成聊天问答类用例。
+
+### 7.2 报告契约（在内核报告契约基础上只增不改）
 
 ```json
 {
@@ -454,12 +460,34 @@ GET    /api/targets/{id}/health
   "summary": {"total": 10, "passed": 7, "failed": 1, "skipped": 2, "score": 0.875},
   "tasks": [
     {"id": "T1", "status": "passed",
+     "metrics": {"invoked_tools": ["search"], "invoked_tools_available": true,
+                 "selected_tools_available": false, "prompt_chars": 84},
      "checks": [{"name": "contains", "passed": true, "skipped": false,
                  "dimension": "quality", "weight": 1.0,
                  "evidence": "...", "expected": "...", "actual": "..."}]}
   ]
 }
 ```
+
+`metrics` 由 harness 统一填充：原生 chat 目标从运行日志解析工具调用，外部目标读取 connector `Trajectory.raw["_ease"]` 的 `tool_calls_available` / `request_chars`；不可用时工具断言 `skipped` 而非失败。
+
+### 7.3 影子验证与抽象 guidance（P0-B1/B2 设计摘要）
+
+- **候选 guidance**：默认按维度输出抽象规则（correctness/safety/tool_use/confirmation/efficiency 模板），任务字面量只保留在 `evidence`；`literal_leak()` 对归一化逐字 ≥8 字符或最长公共子串 ≥12 的命中判高危，高危时下调置信度。`project.yaml` 的 `advisor.guidance_style` / `advisor.allow_literal_guidance` 可切换旧字面量模式。候选的 evidence 不含留出集任务。
+- **三集影子验证**：`affected`（evidence 命中的开发集失败任务）/ `regression`（报告已通过的开发集任务，优先同 `cap:` 标签）/ `holdout`（留出集）。verdict 口径：`verified` 需 affected Δ ≥ `min_delta` 且留出集未回退；`weak` 为提升不足或缺留出集；`rejected` 为分数下降或有回归。配置来自 `project.yaml` 的 `verification` 段（`min_delta/max_affected/max_regression/max_holdout/regression_epsilon/holdout_epsilon`）。
+- **写回后复评**：`evaluate_after_apply` 复用同一套三集逻辑，返回 `verdict`/`degraded`；`degraded=true` 表示写回后未达 verified 门槛，前端提示并保留回滚。
+- **经验库**：仅 `verdict=verified` 的候选自动沉淀经验；`weak/unsupported/error` 保持候选原状态、禁止写回。
+
+### 7.4 任务质量守卫、经验回路与回评明细（P1-A3/B3/B4 设计摘要）
+
+- **任务质量守卫（A3）**：`taskset_gen.validate_tasks()` 在生成截断后运行，输出 `{score, errors, warnings, dropped}`。规则：`unknown_scenario`（scenario 不在能力目录且无别名映射）、`ungrounded_literal`（`expected_contains` 中 ≥4 字且非内置行为词、在 surfaces/README/能力目录/别名中找不到）、`no_behavior_assertion`、`efficiency_only`、`duplicate_task`（同 scenario 字符 3-gram Jaccard ≥0.8，保留首个、其余计入 `dropped`）、`confirmation_weak`、`multi_turn_no_dependency`、`boundary_weak`。规则生成同样附带 quality，前端生成弹窗按 code 聚合展示，`errors` 非空不建议保存。
+- **经验进入候选回路（B3）**：`advisor.retrieve_lessons()` 用失败 check 名 + 失败任务 `tags` 构造查询，检索 `active` 经验（limit 5），丢弃 literal_leak 高危与空 lesson，同类别最多 2 条；`_inject_lessons()` 按候选 category 追加 `- [经验] …` 行，含 surfaces 的候选重新生成 diff 与 block_key，`used_experience` 参与 fingerprint（经验变化会形成新候选）。`service`/`worker` 生成建议前检索，影子验证后按 verdict 回写 `usage_count/success_count`（同 verdict 重复验证不重复记账）；`store.add_experience` 把 literal 或空 guidance 替换为抽象模板，证据追加 `{verification, holdout_delta}`；写回复评 `verdict=rejected` 时来源经验置 `stale`。
+- **变更复评明细（B4）**：`ChangeEval` 携带 `groups`（affected/regression/holdout 三组 delta 与回归任务），变更详情 degraded 横幅按三集展开；列表摘要保留 `degraded` 供「未达门槛」徽标。e2e 用例 `test_degraded_after_apply_eval_and_rollback` 用 fake target 模拟「受影响提升但留出集回归」→ `verdict=rejected`/`degraded=true` → 回滚恢复精确字节。
+
+### 7.5 项目侧 scorer 插件与能力目录兜底（P2-A2/A4a 设计摘要）
+
+- **scorer 插件（A2）**：`evolva/eval/scorer_plugins.py::load_scorer_plugins(spec)` 先 `build_default_registry()`，再按 manifest `scorer_plugins` 逐个加载。路径必须相对 `spec.root`、`.py` 后缀、`resolve()` 后仍在 root 内（拒绝绝对路径、`..`、符号链接逃逸）；模块以 `ease_scorer_plugin_<uuid>` 名字 `importlib` 加载，避免命名冲突。插件导出 `SCORERS` 字典或 `register(registry)` 两种形态，注册经过 `_GuardedRegistry`/`_register_scorer` 统一校验：名字非空、函数可调用、**不得覆盖内置或其他插件已注册的名字**，整包未注册任何 scorer 也报错。**fail-closed**：任何路径/导入/注册错误抛 `ScorerPluginError`（带 hint），worker 把整个 run 置 error，verifier 回 `status=error`，CLI `evolva run` 打印后返回 2；未配置时与默认注册表完全一致。接线点：`worker._execute`、`verifier._run_evaluation`（影子验证同样生效）、`cli.run_cmd`。插件进程内执行，信任级别等同 `process_http` 托管命令，文档标注只加载可信代码。
+- **能力目录兜底（A4a）**：`_capability_catalog()` 按优先级取第一个非空来源：`project.yaml capabilities.agents`（`source: override, confidence: high`，`axes/session/notes` 原样生效）→ surfaces 技能 frontmatter（`frontmatter, medium`）→ README/技能文档中标题含 Agent/Agents/能力/Tools/工具 的段落列表项（`guessed, low`；工具段落的列表项只并入 `tools`）→ 无来源时 `source: none`、`axes=[]`、`coverage=null`。`trusted_scenarios` 只收 override/frontmatter 声明的场景，`validate_tasks` 的 `unknown_scenario` 改用该集合，避免 README 推断名误伤任务；target `session` 配置仍只用于会话能力判断，不推断 Agent 名。前端生成弹窗对 guessed 目录显示「推断」徽标与提示，目录为空时提示「补充 capabilities 后可生成覆盖报告」。
 
 ---
 
@@ -471,7 +499,7 @@ GET    /api/targets/{id}/health
 | `target` | id, project_id, type, lifecycle, config_json, status |
 | `taskset` | id, project_id, name, path, task_count |
 | `task` | id, taskset_id, payload_json, requires_json |
-| `run` | id, project_id, taskset_id, target_id, status, started_at, ended_at, budget_json, taskset_version_id, taskset_hash, taskset_name, taskset_version, gate_config_json |
+| `run` | id, project_id, taskset_id, target_id, status, started_at, ended_at, budget_json, taskset_version_id, taskset_hash, taskset_name, taskset_version, gate_config_json, trials |
 | `taskset_version` | id, project_id, taskset_name, version, content_hash, task_count, content, source, note, created_at；`UNIQUE(project_id, taskset_name, content_hash)` 与 `UNIQUE(project_id, taskset_name, version)` |
 | `task_result` | id, run_id, task_id, status, answer, latency_ms, usage_json |
 | `check` | id, task_result_id, name, dimension, weight, passed, skipped, skip_reason, evidence, expected, actual |
@@ -481,7 +509,7 @@ GET    /api/targets/{id}/health
 
 `fingerprint` 唯一索引，用于候选去重。
 
-`taskset_version` 是内容寻址的不可变快照：`content` 为原始 UTF-8 文本，`content_hash = sha256(原始字节)`；`.jsonl` 仍是编辑源，保存/开始评测时自动去重生成版本。`run` 的五列（`taskset_version_id / taskset_hash / taskset_name / taskset_version / gate_config_json`）在创建时写入后不可变，worker 优先按快照执行；旧 run 这些列为空，回退按路径读文件。迁移由 `PRAGMA table_info` 守卫，旧库启动即自动补齐并回填 `taskset_name`。
+`taskset_version` 是内容寻址的不可变快照：`content` 为原始 UTF-8 文本，`content_hash = sha256(原始字节)`；`.jsonl` 仍是编辑源，保存/开始评测时自动去重生成版本。`run` 的六列（`taskset_version_id / taskset_hash / taskset_name / taskset_version / gate_config_json / trials`）在创建时写入后不可变，worker 优先按快照执行；旧 run 这些列为空，回退按路径读文件。迁移由 `PRAGMA table_info` 守卫，旧库启动即自动补齐并回填 `taskset_name`。`trials` 为 P3-A4b 稳定性重复（1..3，默认 1），报告聚合见 `docs/eval-depth-and-self-evolution.md` §4.4.2。
 
 ---
 
@@ -517,7 +545,7 @@ GET    /api/targets/{id}/health
 
 | 里程碑 | 交付 | 验收标准 | 状态 |
 |---|---|---|---|
-| M0 | fork、`TargetAdapter`、native adapter、P1/P2 | 上游测试全绿；native 报告与改造前逐字段一致 | 完成 |
+| M0 | 内核移植、`TargetAdapter`、native adapter、P1/P2 | 移植后原测试全绿；native 报告与改造前逐字段一致 | 完成 |
 | M1 | `http_openai`、JSONL 任务集、评测与报告（CLI） | 对第一个项目已运行 agent 跑通 5 条任务，报告含 skipped | 完成 |
 | M2 | FastAPI + SSE + 前端 5 页 | 浏览器完成「选项目 → 跑评测 → 看报告 → 看建议」 | 完成（`npm run build` 通过） |
 | M3 | `process_http` + 只读 surface 扫描 + 证据驱动的建议与 diff | 一条命令拉起本地 agent、评测并产出只读 diff | 完成 |
@@ -532,7 +560,7 @@ GET    /api/targets/{id}/health
 | 层级 | 内容 |
 |---|---|
 | 单元 | `connectors` 用本地假服务器（`http.server` / `httpx.MockTransport`）；`scanner` / `diff` / `safety` 用临时目录 fixture |
-| 集成 | native adapter 跑上游现有 eval 用例；`process_http` 用 `python -m http.server` 作为假目标 |
+| 集成 | native adapter 跑移植过来的现有 eval 用例；`process_http` 用 `python -m http.server` 作为假目标 |
 | 契约 | `report_payload` 快照测试，确保只增不改 |
 | 安全 | 越界路径、`shell` 注入字符、SSRF 地址列表的负向用例 |
 | 前端 | Vitest 组件测试；SSE 用 mock 事件流 |
@@ -545,7 +573,7 @@ GET    /api/targets/{id}/health
 
 - Python 3.12，类型注解齐全，`from __future__ import annotations`。
 - 新增模块不得反向依赖 `evolva/web`；`connectors` 与 `project` 保持无 Web 依赖。
-- 上游文件改动必须以 `# fork:` 注释标记，便于同步上游时定位冲突。
+- 移植自 Evolva 的内核文件保持原样；适配改动集中在少数注入点（`harness` / `scorers` / `cli` / `storage`）。
 - 所有对外 JSON 遵循「只增字段、不改语义」。
 - 提交粒度按 patch 项拆分，P1/P2 单独提交，便于回滚。
 
@@ -555,7 +583,7 @@ GET    /api/targets/{id}/health
 
 | 风险 | 应对 |
 |---|---|
-| 上游快速演进导致 fork 冲突 | 改动集中在少数注入点；`# fork:` 标记；定期 rebase |
+| 内核与自研层边界被破坏导致升级困难 | 内核文件保持原样，适配集中在少数注入点；回滚按文件整体替换 |
 | 外部目标无 trace，评分维度缩水 | 报告同时给出「可达维度得分」与「不可达维度清单」，前端明示 |
 | 本地进程启动慢/不稳定 | 健康检查超时 + 明确错误码；失败不阻断其他 target |
 | LLM judge 不稳定 | judge 温度 0、结构化输出校验、失败降级为人工复核标记 |
@@ -589,7 +617,7 @@ GET    /api/targets/{id}/health
 
 ## 16. 附录 A：关键 patch 示意
 
-> 以下为改造意图示意，不替代实际代码；落地时以 P1–P8 清单为准，并统一加 `# fork:` 注释。
+> 以下为改造意图示意，不替代实际代码；落地时以 P1–P8 清单为准。
 
 ### A.1 `eval/harness.py` — 注入 TargetAdapter
 
@@ -601,7 +629,7 @@ result = self.agent.chat(task.prompt)
 ...
 ScorerContext(agent=self.agent)
 
-# after（fork）
+# after（EASE）
 self.target = target or EvolvaTargetAdapter(config, assume_yes=assume_yes)
 self.agent = getattr(self.target, "agent", None)     # 仅 native 路径非 None
 ...
@@ -618,7 +646,7 @@ ScorerContext(agent=self.agent, target=self.target, trace=traj.trace)
 if ctx.agent is None:
     return ScoreCheck(..., passed=False)
 
-# after（fork）：能力缺失 → skipped，不计入分母
+# after（EASE）：能力缺失 → skipped，不计入分母
 if ctx.trace is None:
     return ScoreCheck(..., passed=False, skipped=True,
                       skip_reason="target has no trace capability")
@@ -640,7 +668,7 @@ def __init__(self, agent, dreams_dir): ...
     traces = self.agent.tracer...
     reports = self.agent.config.eval_results_dir
 
-# after（fork）
+# after（EASE）
 def __init__(self, agent=None, dreams_dir=None, *, evidence: EvidenceBundle | None = None):
     self.evidence = evidence or EvidenceBundle.from_agent(agent)
     ...
@@ -660,7 +688,7 @@ if Capability.WRITE_CONFIG not in self.target_caps:
 # before：只吃 Evolva 内部 trace
 analyze(traces: list[dict]) -> list[Proposal]
 
-# after（fork）：先归一化，缺 trace 时降级
+# after（EASE）：先归一化，缺 trace 时降级
 normalized = normalize_trace(traj)            # answer / tool_calls / failed_tools
 proposals = analyze_normalized(normalized)    # 无 trace → 仅做答案质量与失败工具分析
 ```
@@ -694,13 +722,13 @@ after=$(find "$PROJECT_ROOT" -type f -not -path "*/.git/*" -printf "%p %T@\n" | 
 [ "$before" = "$after" ] && echo "OK: 源码未被修改"
 ```
 
-M4 已补：候选生命周期（`PATCH /api/candidates/{id}`）、影子重跑（`POST /api/candidates/{id}/verify`）、outbox 导出（`POST /api/candidates/{id}/export`）、RAG 消融（`POST /api/runs/{id}/ablation`）与 `evolva mcp-server`。2026-11-20 再补：行级 `project scan`（CLI `evolva project scan --project <manifest> [--max-anchors N] [--json]` + `POST /api/projects/{id}/scan`，把 surface 切成确定性章节锚点，建议可直接定位到文件行区间）、在线 target 管理（`POST /api/projects/{id}/targets`、`PATCH/DELETE /api/targets/{id}`、`up/down/health`，同目标单活跃 run）、运行预算（run `budget_json`：max_tasks/max_duration_s/max_total_tokens/max_cost_usd，耗尽后剩余任务 skipped 并正常收尾）、HTTP 重试（429/5xx、尊重 `Retry-After`，SSE 流不重放已消费事件）。任务集持久化（`POST /api/tasksets`/`GET /api/tasksets/{id}`）仍属 P1。2026-11-24 再补：经验修订历史（`experience_version` 追加只读快照表，创建/编辑/合并/恢复各记录一版并去重空编辑；`GET /api/experience/{id}/versions`、`.../versions/compare?from=&to=`、`.../versions/{version_id}`、`POST .../restore`；前端经验库详情带修订历史与「查看/对比当前/恢复」）。
+M4 已补：候选生命周期（`PATCH /api/candidates/{id}`）、影子重跑（`POST /api/candidates/{id}/verify`）、outbox 导出（`POST /api/candidates/{id}/export`）、RAG 消融（`POST /api/runs/{id}/ablation`）与 `evolva mcp-server`。2026-11-20 再补：行级 `project scan`（CLI `evolva project scan --project <manifest> [--max-anchors N] [--json]` + `POST /api/projects/{id}/scan`，把 surface 切成确定性章节锚点，建议可直接定位到文件行区间）、在线 target 管理（`POST /api/projects/{id}/targets`、`PATCH/DELETE /api/targets/{id}`、`up/down/health`，同目标单活跃 run）、运行预算（run `budget_json`：max_tasks/max_duration_s/max_total_tokens/max_cost_usd，耗尽后剩余任务 skipped 并正常收尾）、HTTP 重试（429/5xx、尊重 `Retry-After`，SSE 流不重放已消费事件）。任务集持久化（`POST /api/tasksets`/`GET /api/tasksets/{id}`）仍属 P1。2026-11-24 再补：经验修订历史（`experience_version` 追加只读快照表，创建/编辑/合并/恢复各记录一版并去重空编辑；`GET /api/experience/{id}/versions`、`.../versions/compare?from=&to=`、`.../versions/{version_id}`、`POST .../restore`；前端经验库详情带修订历史与「查看/对比当前/恢复」）。2026-12-02 再补：A4b 稳定性重复（`POST /api/runs` 可选 `trials: 1..3`，任务级 `passed` 要求全部 trial 通过；报告新增 `trials/pass_rate/score_avg/score_std/flaky` 与 `summary.flaky_tasks`；项目页「高级设置」可配，运行页标记不稳定任务）。
 
 ### B.2 验收清单
 
 | # | 检查项 | 通过标准 |
 |---|---|---|
-| 1 | 上游回归 | `pytest -q` 全绿；native 报告与改造前逐字段一致 |
+| 1 | 内核回归 | `pytest -q` 全绿；native 报告与改造前逐字段一致 |
 | 2 | 两种连接方式 | external 与 managed 产出的报告结构完全一致 |
 | 3 | skipped 语义 | 无 trace 目标下，trace 类检查全部 skipped，`score` 不被拉低 |
 | 4 | 报告契约 | 快照测试通过；新增字段不影响旧解析 |

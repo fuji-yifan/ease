@@ -1,17 +1,17 @@
-# Contributing to Evolva
+# Contributing to EASE
 
 ## Development setup
 
 ```bash
-git clone https://github.com/koppx/Evolva.git
-cd Evolva
-python -m pip install -e ".[dev]"
+git clone https://github.com/fuji-yifan/ease.git
+cd ease
+python -m pip install -e ".[dev,web]"
 ```
 
 ## Change requirements
 
-1. Keep runtime state under `.evolva/`; never add credentials, traces, or local
-   workspace artifacts to Git.
+1. Keep runtime state under `~/.ease/` (configurable via `EASE_HOME`); never add
+   credentials, traces, or local workspace artifacts to Git.
 2. Add or update tests for behavior changes. Security and workflow changes need
    failure-path and recovery coverage.
 3. Run the same gates as CI before opening a pull request:

@@ -291,15 +291,26 @@ MCP-as-SUT：直接以 **MCP server 为评测对象**（角色即当前评测主
 
 为已接入项目生成任务集草稿，**不落盘**。`mode` 默认 `rules`（离线、确定性）；`auto` 在有 `OPENAI_API_KEY` 时追加 LLM 任务，否则仅规则；`llm` 需要可用的 LLM。
 
+LLM 模式会先解析能力目录（`capabilities` override → 技能 frontmatter → README 推断，见「项目清单」一节的兜底顺序），target 的会话能力叠加其中，连同 README 摘录一起发送给模型，并要求按该目录覆盖能力。`llm` / `auto` 且 LLM 可用时，若目录非空，响应带 `coverage`：逐个 Agent 场景与横切能力轴（routing / boundary / guardrail / tool-use / confirmation / multi-turn / efficiency）的覆盖计数；`source` 标注目录来源（override/frontmatter/guessed），Agent 行带 `source`/`confidence`（README 推断的行前端标「推断」徽标）；未覆盖项同时写入 `warnings`。能力目录为空时 `coverage` 为 `null`，前端提示补充 `capabilities`。
+
+生成结果附带 `quality`（P1-A3 任务质量守卫，规则生成同样适用）：`score` 为无质量问题任务占比（0–1）、`errors` 为 error 级问题数、`dropped` 为因重复被丢弃的任务 id、`warnings` 为 `[{code, task_id, severity, message}]`，`code` 包括 `unknown_scenario`、`ungrounded_literal`（≥4 字且 surfaces/README/能力目录找不到）、`no_behavior_assertion`、`efficiency_only`、`duplicate_task`（同 scenario 字符 3-gram Jaccard ≥0.8，保留首个）、`confirmation_weak`、`multi_turn_no_dependency`、`boundary_weak`。`errors` 非空时应先修任务再保存。
+
 ```json
-POST {"mode": "rules", "limit": 12}
-{"data": {"tasks": [{"id": "rules-smoke", "...": "..."}], "jsonl": "{...}\n",
-          "count": 8, "warnings": [], "mode": "rules", "llm_used": false,
+POST {"mode": "llm", "limit": 30}
+{"data": {"tasks": [{"id": "form-builder-happy", "...": "..."}], "jsonl": "{...}\n",
+          "count": 26, "warnings": [], "mode": "llm", "llm_used": true,
           "project_id": "low-code-platform",
-          "suggested_path": "~/.ease/projects/low-code-platform/tasksets/generated-20261031-101500.jsonl"}}
+          "suggested_path": "~/.ease/projects/low-code-platform/tasksets/generated-20261031-101500.jsonl",
+          "coverage": {"agents": [{"name": "Form Designer Agent", "scenarios": ["form-builder"], "covered": true, "count": 9,
+                                  "source": "frontmatter", "confidence": "medium"}],
+                       "axes": [{"axis": "multi-turn", "label": "多轮上下文延续", "covered": true, "count": 3}],
+                       "missing": [], "source": "frontmatter", "notes": ""},
+          "quality": {"score": 0.85, "errors": 0, "dropped": ["dup-task"], "warnings": [
+            {"code": "ungrounded_literal", "task_id": "form-build-2", "severity": "warning",
+             "message": "expected_contains 字面量「自定义编号规则」在 surfaces/README/catalog 中找不到……"}]}}}
 ```
 
-错误：`PROJECT_NOT_FOUND` 404、`INVALID_ARGUMENT` 400、`LLM_UNAVAILABLE` 503。
+`rules` 模式、LLM 不可用、或能力目录为空时 `coverage` 为 `null`。错误：`PROJECT_NOT_FOUND` 404、`INVALID_ARGUMENT` 400、`LLM_UNAVAILABLE` 503。
 
 ### GET /api/projects/{project_id}/tasksets
 
@@ -514,6 +525,12 @@ PATCH {"new_name": "smoke.jsonl"}
 
 `budget` 字段均可选：`max_tasks`（最多执行任务数）、`max_duration_s`（总时长秒）、`max_total_tokens`（usage 输入+输出 token 总和）、`max_cost_usd`；取 `0` 或无字段即不限上限。
 
+可选稳定性重复（A4b）：`trials` 取 `1..3`，默认 `1`。大于 1 时每个逻辑任务执行 N 次；任务级 `passed` 要求全部 trial 通过，`failed` 因此包含不稳定任务（flaky）。`max_tasks` 仍按逻辑任务计数，token / cost 预算按实际调用累计。
+
+```json
+{"project_id": "lowcode-agent", "target": "managed", "taskset": "/path/to/tasks.jsonl", "trials": 2}
+```
+
 服务端会校验项目、target 存在且任务集非空，然后立即入队并在后台线程执行。未指定版本时按文件内容自动生成/复用快照；执行只读快照内容，不再读文件。
 
 响应 `202`：
@@ -526,14 +543,14 @@ PATCH {"new_name": "smoke.jsonl"}
           "taskset_version": 2, "taskset_hash": "<sha256>",
           "gate_config": {"gate": {...}, "error": ""},
           "taskset_version_info": {"id": "tv_...", "version": 2, "source": "run"},
-          "budget": {"max_tasks": 10}, "summary": {}}}
+          "budget": {"max_tasks": 10}, "trials": 2, "summary": {}}}
 ```
 
-门禁配置在创建 run 时快照进 `gate_config`，之后修改 sidecar 不影响本次判决；`budget` 同样在创建时固化为 `budget`。
+门禁配置在创建 run 时快照进 `gate_config`，之后修改 sidecar 不影响本次判决；`budget` 与 `trials` 同样在创建时固化。
 
 **并发约束**：同一接入目标同时只允许一个活跃 run（`queued/preparing/running`）。目标已有活跃 run 时返回 409 `RUN_BUSY`（`detail` 带 `target_id` 与 `active_run_id`）；升级自旧库时多余的活跃 run 会在迁移中关闭为 `error`。
 
-错误：`VERSION_NOT_FOUND` 404、`RUN_BUSY` 409、`INVALID_ARGUMENT` 400（任务集不存在/为空/JSONL 有错行/budget 越界）、`PROJECT_NOT_FOUND` 404。
+错误：`VERSION_NOT_FOUND` 404、`RUN_BUSY` 409、`INVALID_ARGUMENT` 400（任务集不存在/为空/JSONL 有错行/budget 越界）、`PROJECT_NOT_FOUND` 404；`trials` 超出 `1..3` 返回 422。
 
 ### GET /api/runs/{id}
 
@@ -547,7 +564,7 @@ PATCH {"new_name": "smoke.jsonl"}
 
 有版本绑定的 run 额外返回 `taskset_version_info`；旧 run 这些字段为空/缺省。
 
-完成后 `summary` 含 `total / passed / failed / skipped / avg_score / p95_duration_ms / estimated_cost_usd / task_success_rate / first_pass_success_rate / tool_calls`。
+完成后 `summary` 含 `total / passed / failed / skipped / avg_score / p95_duration_ms / estimated_cost_usd / task_success_rate / first_pass_success_rate / tool_calls`；使用 `trials>1` 时额外含 `flaky_tasks` 与 `trial_pass_rate`（仅统计非 skipped 任务与 trial）。
 
 状态机：`queued → preparing → running → finished | error | cancelled`（`skipped` 任务不算 failed）。
 
@@ -564,6 +581,8 @@ PATCH {"new_name": "smoke.jsonl"}
 事件类型：`run_started`、`task_started`、`task_done`、`budget_exhausted`、`suggestions_ready`、`run_finished`、`run_cancelled`、`error`。
 
 `budget_exhausted`（预算命中）：`payload` 含 `exhausted_by`（`max_tasks|max_duration_s|max_total_tokens|max_cost_usd`）、`limits`、`used` 与 `skipped_tasks`；随后剩余任务以 `skipped` 逐个 `task_done` 收尾。
+
+`run_started` / `task_started` 的 payload 带 `trials`（本次重复次数）；`trials>1` 时 `task_done` 额外带 `trials`（每次的 `passed/score/duration_ms`）、`pass_rate` 与 `flaky`，供 UI 实时展示不稳定任务。
 
 ```
 id: 3
@@ -597,6 +616,8 @@ data: {"run_id":"run_xxx","summary":{"total":5,"passed":3,"failed":1,"skipped":1
       "T2": {
         "passed": false, "score": 0.0, "skipped": false, "skip_reason": "",
         "duration_ms": 3200,
+        "metrics": {"invoked_tools": ["search"], "invoked_tools_available": true,
+                    "selected_tools_available": false, "prompt_chars": 84},
         "checks": {"contains:表单": false},
         "score_report": {
           "score": 0.0, "passed": false,
@@ -617,6 +638,10 @@ data: {"run_id":"run_xxx","summary":{"total":5,"passed":3,"failed":1,"skipped":1
 ```
 
 **契约原则**：字段只增不改；`skipped` 检查不计入分母；`tasks` 是以任务 id 为键的对象；任务级全部 skipped 时 `skipped=true`、`score=0.0`，且不计入 `failed` 与 `avg_score`。
+
+**稳定性重复（P3-A4b）**：`trials>1` 时 `tasks[id]` 保留原字段并新增 `trials`（每次执行的 `passed/score/duration_ms/skipped/metrics`）、`pass_rate`（通过 trial 占比）、`score_avg`、`score_std`、`flaky`（部分通过部分失败）。任务级 `passed` 为「全部 trial 通过」，失败证据取第一个失败 trial 的 checks / score_report。
+
+**统一轨迹指标（P0-A1）**：`tasks[id].metrics` 会尽量填充 `invoked_tools`（实际调用工具名列表）、`invoked_tools_available` / `selected_tools_available`（目标是否暴露工具调用信号）、`prompt_chars`（发往目标的请求字符数）。原生 chat 目标从运行日志解析工具调用；外部目标读取 connector 的 `_ease` 元数据。任务可使用 `expected_tools`、`forbidden_tools`、`expected_tool_sequence` 与 `tools_used` / `tool_sequence` 评分器：能力不可用时这些检查记为 `skipped` 而非失败；声明可用但未调用则失败。
 
 ### GET /api/runs/{id}/attribution
 
@@ -645,15 +670,19 @@ data: {"run_id":"run_xxx","summary":{"total":5,"passed":3,"failed":1,"skipped":1
   "rationale": "1 条正确性断言未通过。把这些约束写进系统提示词……",
   "confidence": 0.68,
   "risk": "low",
+  "guidance_style": "abstract",
+  "overfit_risk": "low",
+  "literal_matches": 0,
+  "used_experience": [{"id": 3, "title": "表单保存后找不到表单", "similarity": 0.42}],
   "evidence": [{"task": "T2", "check": "contains:42", "expected": "42",
                 "observed": "missing from answer/tool logs"}],
-  "guidance": "- 回复必须显式包含：`42`",
+  "guidance": "- 在最终回答中明确给出与任务要求一致的关键结论，并沿用项目上下文中的既有术语；信息不足时先说明限制。",
   "files": [{
     "path": "prompts/system.md", "anchor": "prompt",
     "diff": "--- a/prompts/system.md\n+++ b/prompts/system.md\n...",
     "before_sha256": "…", "after_sha256": "…",
     "newline": "\n", "bom": false,
-    "block_lines": ["", "## EASE 评测建议", "", "- 回复必须显式包含：`42`", ""],
+    "block_lines": ["", "## EASE 评测建议", "", "- 在最终回答中明确给出与任务要求一致的关键结论…", ""],
     "hunks": [{"old_start": 1, "old_count": 1, "new_start": 1, "new_count": 5, "added": 4, "removed": 0}],
     "added_lines": 4, "removed_lines": 0
   }],
@@ -664,13 +693,17 @@ data: {"run_id":"run_xxx","summary":{"total":5,"passed":3,"failed":1,"skipped":1
 
 建议类别：`prompt`、`safety`、`tool_use`、`efficiency`、`observability`、`capability`。只有声明了 `surfaces` 且找到**可写文本文件**（`.md/.markdown/.mdx/.txt/.prompt`）时才产出 `files[].diff`，否则只给 `guidance` 且 `apply_supported=false`——声明在 `surfaces` 里的 `.ts/.py` 等代码文件只参与扫描，不会被追加 Markdown。生成阶段不写回任何文件；写回需要通过下方的 `POST /api/candidates/{id}/apply` 显式触发，且仅限 `verified` 候选。
 
+**抽象 guidance（P0-B1）**：默认 `guidance_style=abstract`，按维度输出通用规则，任务里的期望/禁用字符串等字面量只留在 `evidence` 中。`literal_matches` 是该 guidance 与任务字面量的逐字命中数（归一化后 ≥8 字符、或最长公共子串 ≥12 视为高危），`overfit_risk` 取 `low|medium|high`；命中高危时 `confidence` 自动下调 20%。`project.yaml` 的 `advisor.guidance_style: literal` 或 `advisor.allow_literal_guidance: true` 可恢复旧的逐字提示模式（仅建议用于调试）。旧 `.suggestions.json` 缓存不会自动去字面量，需 `refresh=true` 重新生成。
+
+**经验注入（P1-B3）**：生成候选前按失败 check 名与失败任务 tags 检索 `active` 经验（项目内与 `scope=global` 均参与），把抽象教训追加为 `- [经验] …` 行并写入候选 `used_experience`（`[{id, title, similarity}]`）；字面量与任务高重合（literal_leak 高危）的经验会被丢弃，同类别最多注入 2 条。经验只追加行为规则、不提高 `confidence`；候选被写回复评时 `used_experience` 会回写经验的 `usage_count/success_count`（`verdict=verified` 计成功）。
+
 ---
 
 ## 6. 候选生命周期、影子验证与经验库（M4，已实现）
 
 候选来自 `GET /api/runs/{id}/suggestions`，并同步写入 SQLite `candidate` 表。状态机：
 
-`proposed → accepted | dismissed`；影子验证通过/失败改写为 `verified | rejected`；导出后为 `exported`；写回时进入 `applying → applied`。
+`proposed → accepted | dismissed`；影子验证 `verified` 改写为 `verified`、`rejected` 改写为 `rejected`，而 `weak`（证据不足）、`unsupported`、`error` 保持原状态且不可写回；导出后为 `exported`；写回时进入 `applying → applied`。
 
 ### GET /api/candidates/{id}
 
@@ -686,9 +719,26 @@ data: {"run_id":"run_xxx","summary":{"total":5,"passed":3,"failed":1,"skipped":1
 
 ### POST /api/candidates/{id}/verify
 
-影子重跑：对受影响任务（最多 3 个）注入候选 guidance 作为临时 system 消息后重跑，对比前后分数。
+三集影子重跑（P0-B2）：把候选 guidance 作为临时 system 消息注入后，分别重跑受影响 / 回归 / 留出集任务，对比前后分数。
 支持 `http_openai`、`process_http`、`http_json`；`http_json` 的请求模板需引用 `${prompt}`、`${messages}` 或 `${overlay}` 之一来接收 overlay，否则返回 `unsupported`。
-**项目文件永不修改。** 通过时自动沉淀经验库。
+**项目文件永不修改。** 仅 `verdict=verified` 时自动沉淀经验库。
+
+任务分组：
+
+- 划分：任务带 `split:holdout` / `split:dev` 标签时以显式标签为准；没有显式标签且任务数 ≥8 时按 `sha256(task_id) % 5 == 0` 确定性抽取约 20% 为留出集，否则无留出集。
+- `affected`：候选 `evidence[].task` 命中的开发集任务（留出集任务永不进入），最多 `max_affected` 个；为空时回退到报告中失败的开发集任务。
+- `regression`：报告中已通过的开发集任务（排除 affected），优先选择与 affected 共享 `cap:` 标签的任务，最多 `max_regression` 个。
+- `holdout`：可用的留出集任务，最多 `max_holdout` 个。
+
+可选 query：`max_affected`、`max_regression`、`max_holdout`、`min_delta`（缺省用 `project.yaml` 的 `verification` 段，再回退内置默认：`min_delta=0.02`、`holdout_epsilon=0.02`、上限各 3）。
+
+判定口径：
+
+- `verified`：affected 提升 ≥ `min_delta`，且存在留出集且留出集未回退（Δ ≥ -`holdout_epsilon`），affected/regression 均无回归；
+- `weak`：有提升但未达门槛，或缺少留出集（`holdout_missing=true`）；
+- `rejected`：affected 分数下降、affected/regression 有回归、或留出集回退超过 `holdout_epsilon`；
+- `unsupported`：没有可重跑任务、目标类型不支持或模板没有 overlay 槽位；
+- `error`：重跑异常。
 
 ```json
 {"data": {
@@ -697,10 +747,23 @@ data: {"run_id":"run_xxx","summary":{"total":5,"passed":3,"failed":1,"skipped":1
     "candidate_id": "cand_xxx",
     "status": "verified",
     "ok": true,
-    "detail": "shadow rerun kept or improved scores with no regressions",
-    "before_avg": 0.0, "after_avg": 0.0, "delta": 0.0,
-    "tasks": [{"task_id": "t1", "before_score": 0.0, "after_score": 0.0,
-               "before_passed": false, "after_passed": false, "skipped": false}],
+    "verdict": "verified",
+    "detail": "受影响任务提升，回归集与留出集未回退",
+    "before_avg": 0.0, "after_avg": 1.0, "delta": 1.0,
+    "tasks": [{"task_id": "t1", "before_score": 0.0, "after_score": 1.0,
+               "before_passed": false, "after_passed": true, "skipped": false}],
+    "groups": {
+      "affected": {"task_ids": ["t1", "t2"], "before_avg": 0.0, "after_avg": 1.0,
+                   "delta": 1.0, "regressions": []},
+      "regression": {"task_ids": ["t3"], "before_avg": 1.0, "after_avg": 1.0,
+                     "delta": 0.0, "regressions": []},
+      "holdout": {"task_ids": ["t8"], "before_avg": 0.0, "after_avg": 1.0,
+                  "delta": 1.0, "regressions": []}
+    },
+    "holdout_missing": false,
+    "no_regression": true,
+    "settings": {"min_delta": 0.02, "max_affected": 3, "max_regression": 3,
+                 "max_holdout": 3, "holdout_epsilon": 0.02},
     "overlay": "EASE shadow evaluation overlay. ..."
   }
 }}
@@ -723,7 +786,7 @@ data: {"run_id":"run_xxx","summary":{"total":5,"passed":3,"failed":1,"skipped":1
 
 ### POST /api/candidates/{id}/apply
 
-受控写回：仅 `verified` 候选可用，必须显式传 `{"confirm": true}`。写回范围仅限 manifest `surfaces` 声明、且后缀为 `.md/.markdown/.mdx/.txt/.prompt` 的文本文件；代码文件返回 `UNSUPPORTED_SURFACE_KIND`。写入前校验当前字节与生成期 `before_sha256` 一致，在 `<ease_home>/projects/<id>/changes/<change_id>/` 落 `ease-change-snapshot.v1` 快照后原子替换，返回 202。
+受控写回：仅 `verified` 候选可用，必须显式传 `{"confirm": true}`。写回范围仅限 manifest `surfaces` 声明、且后缀为 `.md/.markdown/.mdx/.txt/.prompt` 的文本文件；代码文件返回 `UNSUPPORTED_SURFACE_KIND`。写入基于文件最新内容重算 after：候选生成后文件被其他写回修改时自动 rebase（只增删 EASE 自己的 guidance 块，不覆盖其余内容），文件已含建议则跳过，全部已含时返回 `NO_CHANGES`（409）；`before_sha256` 匹配时仍校验 `after_sha256` 候选完整性。快照记录写入前的当前字节，落在 `<ease_home>/projects/<id>/changes/<change_id>/` 的 `ease-change-snapshot.v1` 后原子替换，返回 202。
 
 写回后的评测语义按目标生命周期区分：
 
@@ -749,7 +812,7 @@ data: {"run_id":"run_xxx","summary":{"total":5,"passed":3,"failed":1,"skipped":1
 
 ### GET /api/changes/{id}
 
-变更详情，`files[].diff` 返回行级 unified diff；`eval` 包含写回后评测状态、前后平均分、`delta` 与逐任务分数。
+变更详情，`files[].diff` 返回行级 unified diff；`eval` 包含写回后评测状态、前后平均分、`delta` 与逐任务分数，并附三集复评字段：`verdict`（`verified|weak|rejected|unsupported|error`）、`degraded`（写回后未达 verified 门槛）、`holdout_missing`、`groups` 与 `settings`。`degraded=true` 时前端显示横幅并保留回滚入口。
 
 ### POST /api/changes/{id}/evaluate
 
@@ -777,7 +840,9 @@ data: {"run_id":"run_xxx","summary":{"total":5,"passed":3,"failed":1,"skipped":1
 
 ### GET /api/experience?project_id=&q=&status=&kind=&tag=&scope=&limit=
 
-跨项目经验库。参数：`project_id`（省略则全项目）、`q`（关键词，按 relevance×置信度×(时效衰减)×(有效率) 打分排序，附 `similarity` 与 `score`）、`status`（默认 `active` 才参与注入）、`kind`、`tag`、`scope`（`all|project|global`，默认项目过滤时自动包含 `global`）、`limit`（默认 50，上限 500）。
+跨项目经验库。参数：`project_id`（省略则全项目）、`q`（关键词，按 relevance×置信度×(时效衰减)×(有效率) 打分排序，附 `similarity` 与 `score`）、`status`（默认 `active` 才参与注入；`stale` 为写回复评未通过后被降级的经验，不再注入）、`kind`、`tag`、`scope`（`all|project|global`，默认项目过滤时自动包含 `global`）、`limit`（默认 50，上限 500）。
+
+**经验生命周期（P1-B3）**：`verified` 候选写回后复评 `verdict=rejected` 时，来源候选沉淀的 `active` 经验自动置为 `stale`（保留条目与修订历史，可在 UI 手动改回 `active`）；经验生成时字面量 guidance 会被替换为抽象模板，证据追加 `{verification, holdout_delta}`，并按类别自动打 `cap:guardrail` / `cap:tool-use` / `cap:efficiency` 标签。
 
 ```json
 {"data": [{"id": 3, "project_id": "lowcode-agent", "project_name": "低代码平台",
@@ -942,7 +1007,25 @@ surfaces:
 
 safety:
   deny_paths: [".git", ".env", "node_modules"]
+
+# 可选：手工维护的能力目录（优先级高于技能 frontmatter 与 README 推断）
+capabilities:
+  agents:
+    - name: form-designer
+      scenarios: [form-builder]
+      tools: [form_create, form_update]
+  axes: [routing, multi-turn, tool-use, guardrail, boundary, confirmation, efficiency]
+  session: true
+  notes: "手工维护的能力目录"
+
+# 可选：项目侧 scorer 插件（在 EASE 后端进程内执行，只加载可信代码）
+scorer_plugins:
+  - ./ease_scorers/confirm_flow.py
 ```
+
+**能力目录兜底（P2-A4a）**：能力目录按优先级取第一个有内容的来源——`capabilities` 手工 override → 技能 frontmatter（`tools/scenarios`）→ README/技能文档中标题含 Agent/Agents/能力/Tools/工具 的段落下的列表项（`source: guessed`，仅作参考）→ 全部为空则 `coverage=null`。目录条目带 `source`（override/frontmatter/guessed）与 `confidence`（high/medium/low）；`unknown_scenario` 守卫只对 override/frontmatter 声明的场景生效，README 推断名不误伤任务。target 的 `session` 配置只用于判断会话能力。
+
+**项目侧 scorer 插件（P2-A2）**：`scorer_plugins` 列出项目根目录内的 `.py` 文件（相对路径、不得逃逸 root）。插件二选一：模块级 `SCORERS = {"名字": 函数}`，或 `def register(registry): registry.register(...)`；scorer 签名 `fn(task, context) -> Iterable[ScoreCheck]`（`context.trace/tool_logs/metrics` 可读）。任务显式声明 `"scorers": ["confirm_two_step"]`；项目自定义字段由插件自行读取。加载**fail-closed**：路径非法、文件缺失、导入报错、未注册任何 scorer、或试图覆盖内置 scorer 名字，都会让评测以明确错误结束；未配置时行为与默认注册表完全一致。
 
 ---
 
