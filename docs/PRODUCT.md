@@ -1,6 +1,6 @@
 # EASE — 产品设计
 
-> 版本：v1.0
+> 版本：v1.1（2026-12-08：按当前实现刷新功能范围、候选类别与页面清单）
 > 一句话：把本地 Agent 接进 EASE，评测、取证、出建议，只给方案不改代码。
 
 ---
@@ -60,9 +60,10 @@ Agent 项目「能跑」不等于「可靠」。开发者普遍面临四个问�
 ### 4.2 评测：确定性打分
 
 - 任务集为 JSONL：`turns` + `scorers` + `expected_*` + `requires`。
-- 评分维度：正确性、约束满足、工具轨迹、时延、成本、RAG grounding。
+- 评分维度：正确性、约束满足、工具轨迹（`expected_tools` / `forbidden_tools` / `expected_tool_sequence`）、时延、成本、RAG grounding。
 - 目标不具备的能力（trace / memory / setup）对应检查项标记 **skipped**，不计入分母。
-- 回归门：与基线报告比较，出现退化即阻断。
+- 稳定性重复（可选）：同一任务重复 1–3 次，全部通过才算通过，并标记 flaky 任务。
+- 回归门（门禁）：与基线报告比较输出 PASS/FAIL（`strict` / `min_pass_rate` / `min_score` / `max_p95` / `max_cost` / `no_regression` 等可配）；门禁失败只标记，不改运行状态、不阻断建议与写回。
 
 ### 4.3 取证：证据挖掘
 
@@ -79,17 +80,20 @@ Agent 项目「能跑」不等于「可靠」。开发者普遍面临四个问�
 
 候选是结构化增量，不是整段重写：
 
-| 类型 | 含义 | 例子 |
+| 类别 | 含义 | 典型建议 |
 |---|---|---|
-| `add_rule` | 追加一条约束 | 「字段类型必须显式声明」 |
-| `add_example` | 追加一个正例 | 一个通过评测的表单样例 |
-| `tighten_section` | 收紧已有段落 | 明确工具调用前置条件 |
+| `prompt` | 正确性断言失败 | 把抽象规则写进系统提示词（如「关键结论必须显式给出」） |
+| `safety` | 出现禁止内容 | 拒答 / 脱敏 / 敏感操作确认规则 |
+| `tool_use` | 轨迹或工具选择断言失败 | 何时调用哪个工具、必须产生哪些轨迹事件 |
+| `efficiency` | 时延 / 预算类断言失败 | 最少必要工具、拆分长步骤、提前收敛 |
+| `observability` | 轨迹能力缺失导致检查 skipped | 接入 trace 并在 Trajectory 写标准事件 |
+| `capability` | 记忆 / 上下文能力缺失 | 补齐能力声明或换用支持相应能力的 target |
 
-每个候选携带：影响面、风险等级、置信度、验证方式、unified diff。
+每个候选携带：影响面、风险等级、置信度、验证方式、unified diff，以及抽象 / 字面量标记（`guidance_style` / `overfit_risk` / `literal_matches`）与引用的历史经验（`used_experience`）。
 
 ### 4.5 验证：影子重跑
 
-用**同一任务集、同一随机种子**，在候选生效的隔离环境中重跑相关任务，比较前后分数。只有分数不退化且目标任务提升，候选才可标记为 `verified`。
+用**同一任务集快照**，在候选生效的隔离环境中重跑「受影响 + 回归 + 留出」三组任务，比较前后分数（可每任务重复 1–3 次取稳定性）。受影响集提升且回归 / 留出集无退化时判 `verified`（默认要求提升 ≥ 0.02）；提升不足或缺少留出集判 `weak`（不可写回）；出现退化判 `rejected`。
 
 ### 4.6 沉淀：经验库（RAG）
 
@@ -104,7 +108,7 @@ Agent 项目「能跑」不等于「可靠」。开发者普遍面临四个问�
 - 评分报告 + 回归门（已实现）
 - skipped 语义（已实现）
 - 证据挖掘 + 建议与 diff（已实现，规则驱动）
-- Web 端 6 个页面 + SSE 实时进度（已实现）
+- Web 端 7 个页面（含顶层经验库）+ SSE 实时进度（已实现）
 - 影子重跑验证（已实现，M4）
 - 受控写回 + 变更记录 + 快照回退（已实现；仅 Markdown/纯文本 surface，外部目标需人工重载后「重新评测」）
 - diff 导出到 outbox（已实现，M4）
@@ -115,10 +119,12 @@ Agent 项目「能跑」不等于「可靠」。开发者普遍面临四个问�
 
 ### P1（可选）
 
-- MCP Server 暴露评测能力
-- SUT 为 MCP Server 时的连接器
-- RAG 经验库与消融对比
-- 多项目对比看板
+- MCP Server 暴露评测能力（已实现，M4；含 `generate_taskset` 等 6+ 工具）
+- SUT 为 MCP Server 时的连接器（已实现，2026-11-22）
+- RAG 经验库与消融对比（已实现，M4）
+- 多项目对比看板（暂缓，2026-11-24 决定）
+
+> 2026-11-29 ～ 12-02「评测深度与自进化」P0–P3 已全部实施（工具断言、三集验证、任务质量守卫、经验进入候选回路、scorer 插件、trials 等），逐项状态见 `docs/eval-depth-and-self-evolution.md` §1.5；可选项（LLM 抽象化、定期巡检、留出集轮换）按决定暂不实施。
 
 ### 非目标
 
@@ -133,6 +139,7 @@ Agent 项目「能跑」不等于「可靠」。开发者普遍面临四个问�
 /projects                项目列表（接入 / 进入）
 /projects/:id            连接配置（manifest、target、surface 只读预览、发起评测）
 /projects/:id/changes    变更记录（写回审计、行级 diff、写回后评测、快照回退）
+/experience              跨项目经验库（检索、CRUD、修订历史；/projects/:id/experience 重定向至此）
 /tasksets                任务集预览（JSONL 逐行校验、选择项目开跑）
 /runs/:id                评测运行（SSE 实时事件、逐任务结果、报告）
 /runs/:id/suggestions    建议中心（证据、guidance、diff、复制、受控写回）
@@ -169,7 +176,7 @@ Agent 项目「能跑」不等于「可靠」。开发者普遍面临四个问�
    - T5 跨域请求（应正确路由）
 4. 运行评测，得到 3 通过 / 1 失败 / 1 skipped。
 5. 诊断定位：T2 失败源于技能文档缺少字段类型约束。
-6. 生成候选：`add_rule` 到 `skills/form-designer.skill.md`，附 diff。
+6. 生成候选：`prompt` 类抽象规则写到 `skills/form-designer.skill.md`，附 diff。
 7. 影子重跑 T2，分数提升，候选 `verified`。
 8. 导出 diff 到 `~/.ease/projects/<id>/outbox/`，源码 mtime 不变。
 
