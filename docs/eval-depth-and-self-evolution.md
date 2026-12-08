@@ -1,9 +1,9 @@
 # EASE 评测深度与自进化落地方案
 
-> 版本：v1.3（P0 已实施：A1 轨迹指标/工具断言、B1 抽象 guidance、B2 三集验证；P1 已实施：A3 任务质量守卫、B3 经验进入候选回路、B4 变更复评明细与回滚；P2 已实施：A2 项目侧 scorer 插件、A4a 能力目录兜底；P3 已实施：A4b trials，默认 trials=1、可选 1..3）
+> 版本：v1.4（2026-12-02 实施状态收口：P0–P3 必做项全部完成，可选项按用户决定暂不实施；状态见 §1.5）
 > 日期：2026-12-02（P0 实施 2026-11-29，P1 实施 2026-11-30，P2 实施 2026-12-01，P3-A4b 实施 2026-12-02）
 > 适用仓库：`/mnt/d/frontend/agentclinic`
-> 前置状态：M0–M4、P0 治理、P1 任务集快照、LLM 任务集能力覆盖已完成；`pytest` 基线 528 passed / 1 skipped
+> 前置状态：M0–M4、P0 治理、P1 任务集快照、LLM 任务集能力覆盖已完成
 > 范围：通用 Agent 项目（native / http_openai / http_json / process_http / MCP），不针对某个具体业务 agent 扩展协议字段
 
 ---
@@ -41,6 +41,27 @@ EASE 目前可以「接项目、跑评测、出候选、影子验证、写回、
 | G3 | 构造「受影响任务提升、留出任务下降」的候选时，影子验证判为 rejected，不能进入写回 |
 | G4 | 候选 guidance 中不再出现长度 ≥12 字符的测试字面量（除非项目显式开启字面量模式）；字面量命中写入 evidence 与 overfit_risk |
 | G5 | 同类失败复现时，候选能看到并使用历史已验证经验，usage/success 计数正确增长 |
+
+### 1.5 实施状态（2026-12-02）
+
+**结论：必做项全部完成；可选项按用户决定暂不实施。**
+
+| 条目 | 状态 | 实施位置 / 备注 |
+|---|---|---|
+| A1 轨迹指标与工具断言通用化（P0） | ✅ 已实施 | `eval/harness.py`、`eval/scorers.py`、`connectors/http_json.py`、`connectors/http_openai.py`、`project/taskset_gen.py`；`tests/test_eval_tools.py` |
+| A2 项目侧 scorer 插件（P2） | ✅ 已实施 | `eval/scorer_plugins.py`、`manifest.py`、`worker.py`、`verifier.py`、`cli.py`；`tests/test_plugin_scorers.py` |
+| A3 任务质量守卫（P1） | ✅ 已实施 | `project/taskset_gen.py`（`validate_tasks`）、`TasksetView.vue` |
+| A4a capability catalog 兜底（P2） | ✅ 已实施 | `project/taskset_gen.py`、`manifest.py`（`capabilities`）、`TasksetView.vue` |
+| A4b trials（P3） | ✅ 已实施（默认关闭） | `RunIn.trials` 1..3、`store` 列、`worker`、`harness.combine_trial_results`、RunView；`tests/test_trials.py`。默认 `trials=1` |
+| B1 候选去字面化·最小版（P0） | ✅ 已实施 | `project/advisor.py`（抽象模板、literal_leak、overfit_risk、guidance_style） |
+| B1 可选 LLM 抽象化（P2） | ⏸ 暂不实施 | 用户 2026-12-02 决定；配置项 `advisor.llm_synthesis` 未实现 |
+| B2 三集验证与严格门槛（P0） | ✅ 已实施 | `project/splits.py`、`project/verifier.py`、`web/service.py`、`web/app.py`；`tests/test_verification.py` |
+| B3 经验进入候选生成回路（P1） | ✅ 已实施 | `advisor.py`（检索/注入）、`service.py`、`store.py`（usage/stale）、`tests/test_suggestions.py` |
+| B4 写回复评与降级提示（P1） | ✅ 已实施 | `change_worker.py`、`verifier.py`、`ChangesView.vue`；`tests/test_change_eval.py` |
+| P3 定期复评与自动降级巡检 | ⏸ 暂不实施 | 用户 2026-12-02 决定 |
+| P3 留出集轮换策略与污染提示 | ⏸ 暂不实施 | 用户 2026-12-02 决定 |
+
+**验证记录**：全量 `pytest` **602 passed / 1 skipped**、`vitest` 13 passed、`vue-tsc + vite build` 通过；真机闭环（shadow 验证 → apply → 目标重启 → 复评 degraded → rollback → 重启）已实测。代码提交 `00b4f9b`（P0–P3 代码/前端/测试），文档提交 `74c3b32`（API/DEVELOPMENT/README 等）。
 
 ---
 
@@ -118,7 +139,7 @@ verify_candidate → select_affected_tasks(≤3/≤5) → _run_evaluation(Prompt
 
 ## 4. 评测深度设计
 
-### 4.1 A1：轨迹指标通用化（P0）
+### 4.1 A1：轨迹指标通用化（P0，✅ 已实施）
 
 #### 4.1.1 统一指标契约
 
@@ -228,7 +249,7 @@ if "invoked_tools_available" in context.metrics and not context.metrics["invoked
 | `tests/test_taskset_gen.py::test_sanitize_keeps_tool_fields` | `expected_tools` / `forbidden_tools` / `expected_tool_sequence` 保留 |
 | 新增 `tests/test_eval_tools.py` | native chat 从 `TOOL` 日志解析出 `invoked_tools` |
 
-### 4.2 A2：项目侧 scorer 插件（P2，回应用户「不扩 confirm」）
+### 4.2 A2：项目侧 scorer 插件（P2，✅ 已实施，回应用户「不扩 confirm」）
 
 #### 4.2.1 用法
 
@@ -281,7 +302,7 @@ def register(registry):
 - 插件路径越界被拒绝；
 - 插件抛异常时 run 状态为 error 且 detail 指明插件文件。
 
-### 4.3 A3：任务质量守卫（P1）
+### 4.3 A3：任务质量守卫（P1，✅ 已实施）
 
 #### 4.3.1 触发时机
 
@@ -336,7 +357,7 @@ quality = validate_tasks(tasks, spec, catalog)
 - 规则生成集 quality 不报 error；
 - 不改变保存的 JSONL 内容（除 duplicate 丢弃外）。
 
-### 4.4 A4：能力发现兜底与稳健评分（P2/P3）
+### 4.4 A4：能力发现兜底与稳健评分（P2/P3，✅ 必做项已实施）
 
 #### 4.4.1 A4a capability catalog fallback
 
@@ -387,7 +408,7 @@ capabilities:
 
 ## 5. 自进化落实设计
 
-### 5.1 B1：候选去字面化（P0，最小版）
+### 5.1 B1：候选去字面化（P0，最小版 ✅ 已实施）
 
 #### 5.1.1 策略
 
@@ -432,7 +453,7 @@ capabilities:
 - `used_experience` 参与 fingerprint（见 B3），确保不同经验来源产生不同 candidate id。
 - evidence 保留原始 `expected/observed`，供人工核对；不再写入生效 guidance。
 
-#### 5.1.4 可选 LLM 抽象化（P2）
+#### 5.1.4 可选 LLM 抽象化（P2，⏸ 暂不实施）
 
 - 配置 `advisor.llm_synthesis: true` 时，用 `client.chat_json` 输入「失败维度 + 检查摘要 + 已有抽象规则」合成 guidance。
 - 约束：≤8 行、≤240 字符；禁止出现 ≥8 字符的测试字面量；输出经同一泄漏检查，不通过则回退模板。
@@ -442,7 +463,7 @@ capabilities:
 
 - `store.add_experience` 保持 `lesson=guidance`，但注入前必须经同一泄漏检查（见 B3）；high 风险的旧经验不进入候选。
 
-### 5.2 B2：三集验证与严格门槛（P0）
+### 5.2 B2：三集验证与严格门槛（P0，✅ 已实施）
 
 #### 5.2.1 任务划分
 
@@ -556,7 +577,7 @@ verification:
 | 留出任务失败但不进候选 evidence | `build_suggestions` 不产生针对 holdout 的候选 |
 | API 传 max_holdout=0 | 同 holdout 为空语义 |
 
-### 5.3 B3：经验进入候选生成回路（P1）
+### 5.3 B3：经验进入候选生成回路（P1，✅ 已实施）
 
 #### 5.3.1 生成前检索
 
@@ -597,7 +618,7 @@ lessons = store.search_experience(project_id, query, limit=5)
 - 无经验时行为与现状一致；
 - 消融仍输出 with/without 两列。
 
-### 5.4 B4：写回复评与降级提示（P1）
+### 5.4 B4：写回复评与降级提示（P1，✅ 已实施）
 
 - `change_worker` 写回后复评返回的 `verdict != "verified"` 时：
   ```json
@@ -664,14 +685,16 @@ lessons = store.search_experience(project_id, query, limit=5)
 | 集成 | fake http_json 服务（既有 `base_url` fixture）跑「工具断言 + 三集验证」全链路；fake target 写回后复评 degraded |
 | 回归 | 全量 `pytest`（当前 528 passed / 1 skipped）+ `vue-tsc` + `vite build` |
 
-### 7.2 手工验收
+### 7.2 手工验收（2026-12-02 状态标注）
 
-1. **外部目标轨迹断言**：低代码项目临时任务集加 `expected_tools: ["template_search"]`，跑运行时确认通过；改成不存在工具确认失败；未声明 tool_calls 的 http_openai 目标确认 skip。
-2. **任务质量**：用 LLM 生成 12 条，导出 draft，确认 quality 无 `unknown_scenario`；人为改一条 confirmation 任务去掉禁止完成声明，确认被标记。
-3. **三集验证**：构造一个「只针对 affected 有效」的 overlay（例如在 guid 中写死某测试串），确认 holdout 下降 → rejected；正常项目抽象规则候选确认 verdict。
-4. **经验回路**：同一失败重复跑两次，第二次候选应引用第一条 active 经验；验证后 usage/success 增长。
-5. **写回降级**：临时把目标回答改成劣化版本，写回复评应出现 degraded 横幅，回滚后恢复。
-6. **UI**：TasksetView 质量 chip、SuggestionsView 三集明细、ChangesView 横幅正常渲染。
+| # | 验收项 | 状态 |
+|---|---|---|
+| 1 | 外部目标轨迹断言：低代码任务集加 `expected_tools: ["template_search"]` 通过；不存在工具失败；http_openai 未声明 tool_calls 时 skip | ◐ 自动化覆盖（`tests/test_eval_tools.py`、`tests/test_http_json.py`）；低代码真机专项复演未单独留存 |
+| 2 | 任务质量：LLM 生成 12 条，quality 无 `unknown_scenario`；人为改坏一条 confirmation 任务被标记 | ◐ 自动化覆盖（`tests/test_taskset_gen.py` 规则正反例）；人工改坏演练未单独留存 |
+| 3 | 三集验证：affected 升、holdout 降 → rejected；正常抽象规则候选给出 verdict | ✅ 已完成：e2e `test_change_eval.py::test_degraded_after_apply_eval_and_rollback` 构造该场景并断言 rejected/degraded；真机复评实测 degraded |
+| 4 | 经验回路：同一失败重复跑两次，第二次候选引用 active 经验；验证后 usage/success 增长 | ◐ 自动化覆盖（`tests/test_suggestions.py` B3、`tests/test_m4.py` usage/success）；真机重复失败复演未单独留存 |
+| 5 | 写回降级：目标劣化 → 复评 degraded 横幅 → 回滚恢复 | ✅ 已完成：2026-12-02 真机走通（`chg_20261202_133932_68ac8d25` 复评 degraded/weak，rollback 后文件 hash 恢复） |
+| 6 | UI：TasksetView 质量 chip、SuggestionsView 三集明细、ChangesView 横幅 | ◐ 构建与页面联调通过；专项无头截图未单独留存 |
 
 ### 7.3 完成定义（DoD）
 
@@ -685,7 +708,7 @@ lessons = store.search_experience(project_id, query, limit=5)
 
 ## 8. 实施阶段
 
-### P0：评测可信 + 验证可信（先做）
+### P0：评测可信 + 验证可信（先做）—— ✅ 已实施
 
 | 项 | 文件 | 说明 |
 |---|---|---|
@@ -697,7 +720,7 @@ lessons = store.search_experience(project_id, query, limit=5)
 
 P0 完成即满足 G1/G3/G4 的骨架。
 
-### P1：任务质量 + 经验闭环 + 降级提示
+### P1：任务质量 + 经验闭环 + 降级提示 —— ✅ 已实施
 
 | 项 | 文件 |
 |---|---|
@@ -705,7 +728,7 @@ P0 完成即满足 G1/G3/G4 的骨架。
 | B3 | `service.py`、`worker.py`、`advisor.py`、`store.py`、`tests/test_suggestions.py`、`tests/test_web.py` |
 | B4 | `change_worker.py`、`verifier.py`、`ChangesView.vue`、`types.ts`、`tests/test_change_eval.py` |
 
-### P2：通用扩展
+### P2：通用扩展 —— ✅ 必做项已实施（B1 LLM 合成为可选项，⏸ 暂不实施）
 
 | 项 | 文件 |
 |---|---|
@@ -714,11 +737,11 @@ P0 完成即满足 G1/G3/G4 的骨架。
 | B1 LLM 合成 | `advisor.py`、配置读取 |
 | 文档 | `API.md`、`DEVELOPMENT.md` 同步 |
 
-### P3：可选稳健性
+### P3：可选稳健性 —— 按用户决定只做 A4b，其余暂不实施
 
-- A4b trials（已实施：run/worker/report/gate/前端，默认 `trials=1`）；
-- 定期复评与自动降级巡检（未实施）；
-- 留出集轮换策略与提示（未实施）。
+- A4b trials（✅ 已实施：run/worker/report/gate/前端，默认 `trials=1`）；
+- 定期复评与自动降级巡检（⏸ 暂不实施，2026-12-02 用户决定）；
+- 留出集轮换策略与提示（⏸ 暂不实施，2026-12-02 用户决定）。
 
 ---
 
